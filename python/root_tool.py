@@ -90,6 +90,10 @@ class App:
         self.roi_vars = [tk.StringVar() for _ in range(4)]
         self.base_mem = {}                  # 記憶した根元 {"左": [fx, fy], ...} (測定範囲に対する割合)
         self.mem_label = tk.StringVar()
+        self.crop = None                    # 切り抜く範囲 [左, 上, 幅, 高さ] (元の画像に対する割合。全画像共通)
+        self.crop_mode = False              # 切り抜く範囲を選んでいる最中
+        self.crop_sel = None                # 選んでいる範囲 (この画像の px)
+        self.crop_label = tk.StringVar()
 
         self.vars = {k: tk.StringVar(value=f"{v:g}") for k, v in DEFAULTS.items() if isinstance(v, float)}
         self.threshold = tk.StringVar(value=DEFAULTS["threshold"])
@@ -111,6 +115,7 @@ class App:
 
         self._build()
         self.show_mem()
+        self.show_crop()
         if LAST_SETTINGS.exists():
             try:
                 self.apply_settings(json.loads(LAST_SETTINGS.read_text(encoding="utf-8")))
@@ -234,6 +239,20 @@ class App:
         ttk.Label(rf, textvariable=self.mem_label, foreground="#555", wraplength=360).grid(
             row=8, column=0, columnspan=2, sticky="w", padx=4, pady=(0, 4))
 
+        cf = ttk.LabelFrame(right, text="切り抜き (トリミング)")
+        cf.pack(fill="x", pady=(0, 6))
+        cb = ttk.Frame(cf)
+        cb.pack(fill="x", padx=4, pady=(2, 0))
+        self.btn_crop = ttk.Button(cb, text="切り抜く範囲を選ぶ", command=self.toggle_crop)
+        self.btn_crop.pack(side="left")
+        self.btn_crop_apply = ttk.Button(cb, text="全画像をこの範囲で切り抜く", command=self.apply_crop, state="disabled")
+        self.btn_crop_apply.pack(side="left", padx=2)
+        self.btn_crop_one = ttk.Button(cb, text="この画像だけ", command=self.apply_crop_one, state="disabled")
+        self.btn_crop_one.pack(side="left", padx=2)
+        ttk.Button(cb, text="解除", command=self.clear_crop).pack(side="left")
+        ttk.Label(cf, textvariable=self.crop_label, foreground="#555", wraplength=360).pack(
+            fill="x", padx=4, pady=(2, 4))
+
         pf = ttk.LabelFrame(right, text="設定ファイル (計測条件の保存/読込)")
         ttk.Button(pf, text="設定を保存…", command=self.save_preset).grid(row=0, column=0, sticky="ew", padx=2)
         ttk.Button(pf, text="設定を読込…", command=self.load_preset).grid(row=0, column=1, sticky="ew", padx=2)
@@ -317,18 +336,24 @@ class App:
         s.update(threshold=t, invert=self.invert.get())
         return s
 
-    def make_args(self, s, roi="auto"):
+    def crop_of(self, it):
+        """その画像に使う切り抜き: 画像ごとの切り抜きがあればそれ、なければ全画像共通のもの。"""
+        c = it.get("crop") or self.crop
+        return tuple(c) if c else None
+
+    def make_args(self, s, roi="auto", crop=None):
         return rl.make_args(
             mark_mm=s["mark_mm"], min_mm=s["min_mm"], top_band=s["top_pct"] / 100,
             background=int(s["background"]), blob=s["blob_pct"] / 100, blur=s["blur"],
-            min_size=int(s["min_size"]), threshold=s["threshold"], invert=s["invert"], roi=roi)
+            min_size=int(s["min_size"]), threshold=s["threshold"], invert=s["invert"], roi=roi,
+            crop=crop)
 
     def collect_settings(self):
         s = self.conditions()
         return {"tool": APP_NAME, "version": 1, **s,
                 "output_dir": self.out_dir.get().strip(), "output_csv": self.out_csv.get(),
                 "output_overlay": self.out_overlay.get(), "copy_header": self.copy_header.get(),
-                "last_dir": self.last_dir, "base_memory": self.base_mem}
+                "last_dir": self.last_dir, "base_memory": self.base_mem, "crop": self.crop}
 
     def apply_settings(self, s):
         for k, var in self.vars.items():
@@ -341,15 +366,18 @@ class App:
         self.out_overlay.set(s.get("output_overlay", True))
         self.copy_header.set(s.get("copy_header", True))
         self.base_mem = {k: list(v) for k, v in (s.get("base_memory") or {}).items() if k in ("左", "右")}
+        c = s.get("crop")
+        self.crop = [float(v) for v in c] if c and len(c) == 4 else None
         if hasattr(self, "mem_label"):
             self.show_mem()
+            self.show_crop()
         if s.get("last_dir") and Path(s["last_dir"]).is_dir():
             self.last_dir = s["last_dir"]
 
     def reset_conditions(self):
         keep = {"output_dir": self.out_dir.get(), "output_csv": self.out_csv.get(),
                 "output_overlay": self.out_overlay.get(), "copy_header": self.copy_header.get(),
-                "last_dir": self.last_dir, "base_memory": self.base_mem}
+                "last_dir": self.last_dir, "base_memory": self.base_mem, "crop": self.crop}
         self.apply_settings({**DEFAULTS, **keep, "threshold": "otsu"})
 
     def save_last(self):
@@ -412,7 +440,7 @@ class App:
         for p in new:
             self.files.append(p)
             self.items[p] = {"status": "待ち", "data": None, "error": None, "roi": self.fixed_roi,
-                             "force": {}, "excl": set()}
+                             "force": {}, "excl": set(), "crop": None}
             self.tree.insert("", "end", iid=str(p), text=p.name, values=("", "", "待ち"))
         if new and self.cur is None:
             self.tree.selection_set(str(new[0]))
@@ -457,7 +485,7 @@ class App:
             it = self.items[p]
             it["status"] = "待ち"
             self.update_row(p)
-            self.jobs.put(("measure", self.gen, p, self.make_args(s, it["roi"] or "auto")))
+            self.jobs.put(("measure", self.gen, p, self.make_args(s, it["roi"] or "auto", self.crop_of(it))))
             self.n_total += 1
         self.btn_cancel.configure(state="normal")
         self.update_progress()
@@ -585,6 +613,8 @@ class App:
 
     # ---------- 結果の表示 ----------
     def show_result(self):
+        if hasattr(self, "crop_label"):
+            self.show_crop()
         it = self.items.get(self.cur) if self.cur else None
         d = it["data"] if it else None
         self.btn_auto_roi.configure(state="normal" if it and it["roi"] else "disabled")
@@ -720,6 +750,20 @@ class App:
         c = self.canvas
         c.delete("ov")
         it = self.items.get(self.cur) if self.cur else None
+        if self.img is not None and self.crop_mode:   # 切り抜く範囲を選んでいる間は、その枠だけを出す
+            if self.crop_sel:
+                x, y, w, h = self.crop_sel
+                W, H = self.img.size
+                for box in ((0, 0, W, y), (0, y + h, W, H), (0, y, x, y + h), (x + w, y, W, y + h)):
+                    if box[2] > box[0] and box[3] > box[1]:
+                        c.create_rectangle(*self._c(box[0], box[1]), *self._c(box[2], box[3]), fill="#000000",
+                                           stipple="gray50", outline="", tags="ov")
+                c.create_rectangle(*self._c(x, y), *self._c(x + w, y + h), outline="#ffffff", width=2, tags="ov")
+            return
+        cc = self.crop_of(it) if it else self.crop
+        if self.img is not None and cc:
+            x, y, w, h = rl.crop_box((self.img.size[1], self.img.size[0]), cc)
+            c.create_rectangle(*self._c(x, y), *self._c(x + w, y + h), outline="#ffffff", dash=(2, 4), tags="ov")
         if self.img is None or not it or not it["data"]:
             return
         d = it["data"]
@@ -829,7 +873,7 @@ class App:
         info = f"カーソル位置: X={int(ix)}  Y={int(iy)}" if 0 <= ix < w and 0 <= iy < h else ""
         cursor = "crosshair"
         if not self.drag:
-            ln, side = self.hit_line(e)
+            ln, side = self.hit_line(e) if not self.crop_mode else (None, None)
             if ln is not None:
                 cursor = "hand2"
                 picked = any(ln is p for p in self.items[self.cur]["data"]["picked"])
@@ -848,6 +892,8 @@ class App:
 
     # ---------- 測定範囲 (黄色の枠) を手で直す ----------
     def cur_roi(self):
+        if self.crop_mode:
+            return self.crop_sel
         it = self.items.get(self.cur) if self.cur else None
         if not it:
             return None
@@ -926,14 +972,24 @@ class App:
                                      dash=(6, 3), tags="drag")
         self.canvas.create_line(*self._c(x + w / 2, y), *self._c(x + w / 2, y + h), fill="#ffffff",
                                 dash=(2, 4), tags="drag")
-        for var, v in zip(self.roi_vars, (x, y, w, h)):
-            var.set(str(v))
+        if not self.crop_mode:
+            for var, v in zip(self.roi_vars, (x, y, w, h)):
+                var.set(str(v))
 
     def on_release(self, e):
         dg, self.drag = self.drag, None
         if not dg:
             return
         self.canvas.delete("drag")
+        if self.crop_mode:
+            if dg["moved"]:
+                r = self._drag_roi_from(dg, e)
+                if r[2] >= 30 and r[3] >= 30:
+                    self.crop_sel = r
+                    self.btn_crop_apply.configure(state="normal")
+                    self.btn_crop_one.configure(state="normal")
+            self.draw_overlay()
+            return
         if not dg["moved"]:          # クリック: 線を採用・除外する
             self.click_line(e)
             return
@@ -1073,6 +1129,91 @@ class App:
                            base_x=int(best["base"][1]), base_y=int(best["base"][0]),
                            tip_x=int(best["tip"][1]), tip_y=int(best["tip"][0]))
         d["picked"] = picked
+
+    # ---------- 切り抜き (トリミング) ----------
+    def toggle_crop(self):
+        if self.crop_mode:
+            self.crop_mode = False
+        elif self.img is None:
+            messagebox.showinfo(APP_NAME, "先に画像を追加して、一覧から選んでください")
+            return
+        else:
+            self.crop_mode = True
+            c = self.crop_of(self.items[self.cur]) if self.cur in self.items else self.crop
+            self.crop_sel = rl.crop_box((self.img.size[1], self.img.size[0]), c) if c else None
+        self.btn_crop.configure(text="やめる" if self.crop_mode else "切り抜く範囲を選ぶ")
+        st = "normal" if self.crop_mode and self.crop_sel else "disabled"
+        self.btn_crop_apply.configure(state=st)
+        self.btn_crop_one.configure(state=st)
+        self.show_crop()
+        self.draw_overlay()
+
+    def apply_crop(self):
+        if not self.crop_sel or self.img is None:
+            return
+        W, H = self.img.size
+        x, y, w, h = self.crop_sel
+        self.set_crop([round(x / W, 5), round(y / H, 5), round(w / W, 5), round(h / H, 5)])
+        self.status.set("全画像をこの範囲で切り抜いて測り直します")
+
+    def apply_crop_one(self):
+        """画角が違う画像だけ、別の範囲で切り抜く。"""
+        if not self.crop_sel or self.img is None or self.cur not in self.items:
+            return
+        W, H = self.img.size
+        x, y, w, h = self.crop_sel
+        it = self.items[self.cur]
+        it.update(crop=[round(x / W, 5), round(y / H, 5), round(w / W, 5), round(h / H, 5)],
+                  roi=None, force={}, excl=set())
+        self.crop_mode = False
+        self.btn_crop.configure(text="切り抜く範囲を選ぶ")
+        self.btn_crop_apply.configure(state="disabled")
+        self.btn_crop_one.configure(state="disabled")
+        self.show_crop()
+        self.enqueue([self.cur])
+        self.draw_overlay()
+        self.status.set("この画像だけを切り抜いて測り直します")
+
+    def clear_crop(self):
+        if self.crop_mode:
+            self.toggle_crop()
+        own = [p for p, it in self.items.items() if it.get("crop")]
+        if self.crop or own:
+            for p in own:
+                self.items[p]["crop"] = None
+            self.set_crop(None)
+            self.status.set("切り抜きを解除して、元の画像で測り直します")
+
+    def set_crop(self, crop):
+        """切り抜く範囲を変えたら、手で直した測定範囲と根の選び直しは捨てて全画像を測り直す。"""
+        self.crop = crop
+        self.crop_mode = False
+        self.btn_crop.configure(text="切り抜く範囲を選ぶ")
+        self.btn_crop_apply.configure(state="disabled")
+        self.btn_crop_one.configure(state="disabled")
+        self.fixed_roi = None
+        for it in self.items.values():
+            it.update(roi=None, force={}, excl=set())
+        self.save_last()
+        self.show_crop()
+        self.enqueue(list(self.files))
+        self.draw_overlay()
+
+    def show_crop(self):
+        if self.crop_mode:
+            t = ("画像の上をドラッグして、水槽と青いテープが入るように囲んでください（辺・角で伸び縮み、内側で移動）。"
+                 "囲んだら「全画像をこの範囲で切り抜く」か、画角が違う画像なら「この画像だけ」。")
+        elif self.cur in self.items and self.items[self.cur].get("crop"):
+            c = self.items[self.cur]["crop"]
+            t = (f"この画像は個別に切り抜いて測っています（左 {c[0]:.0%}・上 {c[1]:.0%}・幅 {c[2]:.0%}・高さ {c[3]:.0%}）。"
+                 "画角が違う画像は、その画像を選んで「この画像だけ」で範囲を選び直せます。")
+        elif self.crop:
+            c = self.crop
+            t = (f"全画像を切り抜いて測っています（左 {c[0]:.0%}・上 {c[1]:.0%}・幅 {c[2]:.0%}・高さ {c[3]:.0%}。"
+                 "白い点線の枠）。あとから追加した画像にも使います。")
+        else:
+            t = "切り抜きなし。撮ったままの写真は、ここで水槽の周りを囲むと測れます。"
+        self.crop_label.set(t)
 
     # ---------- 根元の位置を記憶する ----------
     def remember_bases(self):

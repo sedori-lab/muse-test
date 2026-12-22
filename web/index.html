@@ -90,6 +90,13 @@ tfoot td{font-weight:700;border-bottom:0}
       <div class="row"><input type="file" id="file" accept="image/*" multiple style="font-size:13px;max-width:100%"></div>
       <div class="row"><label for="imgsel">表示中</label><select id="imgsel" style="flex:1;width:auto"></select><button id="sample2">作例</button></div>
       <p class="note" id="queue" aria-live="polite"></p>
+      <h3>切り抜き（トリミング）</h3>
+      <div class="row"><button data-mode="crop" aria-pressed="false" id="cropBtn">切り抜く範囲を選ぶ</button><button id="cropOff">切り抜きを解除</button></div>
+      <div id="cropBox" hidden>
+        <p class="note">元の画像の上で、水槽と青いテープが入るように囲みます。辺・角をドラッグで伸び縮み、内側をドラッグで移動、外側からドラッグで囲み直し。</p>
+        <div class="row"><button class="go" id="cropAll">全画像をこの範囲で切り抜く</button><button id="cropOne">この画像だけ</button><button id="cropCancel">やめる</button></div>
+      </div>
+      <p class="note" id="cropTxt"></p>
     </section>
     <section>
       <h2>この画像の結果</h2>
@@ -143,7 +150,7 @@ const cv=$('cv'),ctx=cv.getContext('2d'),stage=$('stage');
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const store={get(k,d){try{const v=localStorage.getItem('rootlen:'+k);return v?JSON.parse(v):d}catch{return d}},set(k,v){try{localStorage.setItem('rootlen:'+k,JSON.stringify(v))}catch{}}};
 const S={imgs:new Map(),name:'',img:null,W:0,H:0,gray:null,v:{s:1,x:0,y:0},mode:'pan',pxmm:0,scales:new Map(),rois:new Map(),queue:[],busy:false,
-  cur:[],calib:[],roi:null,auto:null,ovc:null,rows:store.get('rows',[]),choice:new Map(),mem:store.get('mem',{}),sel:null,mouse:null,space:false,nextId:1};
+  cur:[],calib:[],roi:null,auto:null,ovc:null,rows:store.get('rows',[]),choice:new Map(),mem:store.get('mem',{}),orig:new Map(),crops:new Map(),cropAll:store.get('crop',null),cropSel:null,sel:null,mouse:null,space:false,nextId:1};
 S.nextId=S.rows.reduce((m,r)=>Math.max(m,r.id+1),1);
 const save=()=>store.set('rows',S.rows);
 const fmt=(v,d=2)=>v!=null&&Number.isFinite(v)?v.toFixed(d):'';
@@ -155,16 +162,19 @@ const toScr=(x,y)=>[x*S.v.s+S.v.x,y*S.v.s+S.v.y];
 const say=t=>{$('msg').textContent=t;clearTimeout(say.t);say.t=setTimeout(()=>$('msg').textContent='',4000)};
 
 /* ---------- 画像読み込み ---------- */
-function addImage(name,img){S.imgs.set(name,img);const o=document.createElement('option');o.value=name;o.textContent=name;$('imgsel').append(o);S.queue.push(name);drain()}
+function addImage(name,img){S.orig.set(name,img);
+  if(S.cropAll){S.crops.set(name,S.cropAll);img=cropOf(img,S.cropAll)}
+  S.imgs.set(name,img);const o=document.createElement('option');o.value=name;o.textContent=name;$('imgsel').append(o);S.queue.push(name);drain()}
 /* 読み込んだ画像を順番に自動測定する */
 async function drain(){if(S.busy)return;S.busy=true;
   while(S.queue.length){const n=S.queue.shift();$('queue').textContent=`測定中：${n}${S.queue.length?`（残り ${S.queue.length} 枚）`:''}`;await show(n)}
   S.busy=false;$('queue').textContent=S.imgs.size>1?`${S.imgs.size} 枚を測定しました。結果一覧にまとめてあります`:''}
 function show(name){
+  if(S.mode==='crop')setMode('pan');
   S.name=name;S.img=S.imgs.get(name);S.W=S.img.naturalWidth||S.img.width;S.H=S.img.naturalHeight||S.img.height;
   S.gray=null;S.rgba=null;S.auto=null;S.ovc=null;S.cur=[];S.calib=[];
   const c=S.scales.get(name);S.pxmm=c?c.pxmm:0;S.mark=c?c.mark:null;S.roi=S.rois.has(name)?S.rois.get(name).roi:null;
-  $('imgsel').value=name;$('empty').hidden=true;$('run').disabled=false;
+  $('imgsel').value=name;$('empty').hidden=true;showCrop();$('run').disabled=false;
   $('autoLen').innerHTML='<small>測定中…</small>';$('autoInfo').textContent='';showScale();renderRows();updCur();fit();
   return new Promise(res=>setTimeout(()=>{autoMeasure();res()},30));
 }
@@ -213,6 +223,32 @@ const makeSample=()=>{
 };
 $('sample2').onclick=makeSample;
 
+/* ---------- 切り抜き ---------- */
+/* 切り抜く範囲は元の画像に対する割合 [x, y, 幅, 高さ] で持つ（同じ画角なら大きさが違う画像にも使える） */
+const dimOf=im=>[im.naturalWidth||im.width,im.naturalHeight||im.height];
+function cropOf(im,f){const[W,H]=dimOf(im),x=Math.round(f[0]*W),y=Math.round(f[1]*H),w=Math.max(8,Math.min(W-x,Math.round(f[2]*W))),h=Math.max(8,Math.min(H-y,Math.round(f[3]*H)));
+  const c=document.createElement('canvas');c.width=w;c.height=h;c.getContext('2d').drawImage(im,x,y,w,h,0,0,w,h);return c}
+function showCrop(){const n=S.name&&S.crops.get(S.name);
+  $('cropTxt').textContent=(n?`この画像は切り抜いて測っています（左 ${Math.round(n[0]*100)}%・上 ${Math.round(n[1]*100)}%・幅 ${Math.round(n[2]*100)}%・高さ ${Math.round(n[3]*100)}%）。`:S.name?'この画像は切り抜いていません。':'')
+    +(S.cropAll?'新しく読み込む画像も同じ範囲で自動で切り抜きます。':'')}
+/* 切り抜いた（または元に戻した）画像は、スケール・測定範囲・選び直しを捨てて測り直す */
+function setCrop(names,f){for(const n of names){const o=S.orig.get(n);if(!o)continue;
+    if(f)S.crops.set(n,f);else S.crops.delete(n);S.imgs.set(n,f?cropOf(o,f):o);
+    S.scales.delete(n);S.rois.delete(n);S.choice.delete(n);S.rows=S.rows.filter(r=>r.img!==n);
+    if(!S.queue.includes(n))S.queue.push(n)}
+  save();renderRows();drain()}
+function enterCrop(){if(!S.name||!S.orig.has(S.name))return false;const o=S.orig.get(S.name),[W,H]=dimOf(o),f=S.crops.get(S.name)||S.cropAll;
+  S.img=o;S.W=W;S.H=H;S.cropSel=f?[f[0]*W,f[1]*H,f[2]*W,f[3]*H].map(Math.round):null;$('cropBox').hidden=false;fit();return true}
+function leaveCrop(){$('cropBox').hidden=true;S.cropSel=null;if(S.name){S.img=S.imgs.get(S.name);[S.W,S.H]=dimOf(S.img);fit()}}
+const cropFrac=()=>{const r=S.cropSel;return r&&r[2]>20&&r[3]>20?[r[0]/S.W,r[1]/S.H,r[2]/S.W,r[3]/S.H].map(v=>+v.toFixed(5)):null};
+$('cropAll').onclick=()=>{const f=cropFrac();if(!f){say('切り抜く範囲を囲んでください');return}
+  S.cropAll=f;store.set('crop',f);setMode('pan');say('全画像を切り抜いて測り直します');setCrop([...S.imgs.keys()],f);showCrop()};
+$('cropOne').onclick=()=>{const f=cropFrac();if(!f){say('切り抜く範囲を囲んでください');return}
+  setMode('pan');say('この画像を切り抜いて測り直します');setCrop([S.name],f);showCrop()};
+$('cropCancel').onclick=()=>setMode('pan');
+$('cropOff').onclick=()=>{if(S.mode==='crop')setMode('pan');const had=S.cropAll||S.crops.size;S.cropAll=null;store.set('crop',null);
+  if(!had){say('切り抜きはしていません');return}say('切り抜きを解除して、元の画像で測り直します');setCrop([...S.crops.keys()],null);showCrop()};
+
 /* ---------- 表示 ---------- */
 let dpr=1;
 function resize(){dpr=devicePixelRatio||1;const r=stage.getBoundingClientRect();cv.width=Math.round(r.width*dpr);cv.height=Math.round(r.height*dpr);S.autoFit?fit():draw()}
@@ -226,6 +262,11 @@ function draw(){
   if(!S.img){$('zoom').textContent='';return}
   ctx.imageSmoothingEnabled=S.v.s<2;
   ctx.drawImage(S.img,S.v.x,S.v.y,S.W*S.v.s,S.H*S.v.s);
+  if(S.mode==='crop'){const r=S.cropSel;if(r){const[a,b]=toScr(r[0],r[1]),w=r[2]*S.v.s,h=r[3]*S.v.s,[X,Y]=toScr(0,0),WW=S.W*S.v.s,HH=S.H*S.v.s;
+      ctx.fillStyle='#000a';ctx.fillRect(X,Y,WW,b-Y);ctx.fillRect(X,b+h,WW,Y+HH-b-h);ctx.fillRect(X,b,a-X,h);ctx.fillRect(a+w,b,X+WW-a-w,h);
+      ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.setLineDash([]);ctx.strokeRect(a,b,w,h);ctx.fillStyle='#fff';
+      for(const[px,py]of[[a,b],[a+w,b],[a,b+h],[a+w,b+h]])ctx.fillRect(px-4,py-4,8,8)}
+    $('zoom').textContent=Math.round(S.v.s*100)+'%';return}
   const A=S.auto,ov=$('showov').checked;
   if(S.ovc&&ov){const[ox,oy,ow,oh]=S.ovo,[a,b]=toScr(ox,oy);ctx.drawImage(S.ovc,a,b,ow*S.v.s,oh*S.v.s)}
   if(A&&ov){for(const ch of A.chains)line(ch,'#ff5a3c',1.4);
@@ -251,7 +292,10 @@ function draw(){
 function hud(t){const h=$('hud');h.hidden=!t;h.textContent=t||''}
 
 /* ---------- 操作 ---------- */
-function setMode(m){S.mode=m;document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===m));
+function setMode(m){const was=S.mode;
+  if(m==='crop'&&was!=='crop'&&!enterCrop()){say('先に画像を読み込んでください');m='pan'}
+  if(was==='crop'&&m!=='crop'){S.mode=m;leaveCrop()}
+  S.mode=m;document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===m));
   if(m!=='trace')S.cur=[];if(m!=='calib'){S.calib=[];$('calibBox').hidden=true}
   stage.style.cursor=m==='pan'?'grab':'crosshair';updCur();draw()}
 document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
@@ -260,20 +304,23 @@ cv.addEventListener('contextmenu',e=>e.preventDefault());
 cv.addEventListener('pointerdown',e=>{
   if(!S.img)return;cv.setPointerCapture(e.pointerId);
   const pan=e.button===1||e.button===2||S.space||S.mode==='pan';
-  drag={x:e.offsetX,y:e.offsetY,vx:S.v.x,vy:S.v.y,pan,moved:false,btn:e.button,roi:!pan&&S.mode==='roi'?toImg(e.offsetX,e.offsetY):null,
-    rmode:!pan&&S.mode==='roi'?roiMode(e.offsetX,e.offsetY):null,roi0:S.roi?S.roi.slice():null};
+  const rect=S.mode==='crop'?S.cropSel:S.roi,edit=!pan&&(S.mode==='roi'||S.mode==='crop');
+  drag={x:e.offsetX,y:e.offsetY,vx:S.v.x,vy:S.v.y,pan,moved:false,btn:e.button,crop:S.mode==='crop',roi:edit?toImg(e.offsetX,e.offsetY):null,
+    rmode:edit?roiMode(e.offsetX,e.offsetY,rect):null,roi0:rect?rect.slice():null};
 });
 cv.addEventListener('pointermove',e=>{
   if(!S.img)return;S.mouse=toImg(e.offsetX,e.offsetY);
   if(drag){const dx=e.offsetX-drag.x,dy=e.offsetY-drag.y;if(Math.hypot(dx,dy)>4)drag.moved=true;
     if(drag.pan){S.v.x=drag.vx+dx;S.v.y=drag.vy+dy;S.autoFit=false}
     else if(drag.roi&&drag.moved){const[a,b]=drag.roi,[c,d]=S.mouse,m=drag.rmode,r0=drag.roi0;
-      if(m==='new'||!r0)S.roi=clampRoi([Math.min(a,c),Math.min(b,d),Math.abs(c-a),Math.abs(d-b)]);
+      let nr;
+      if(m==='new'||!r0)nr=clampRoi([Math.min(a,c),Math.min(b,d),Math.abs(c-a),Math.abs(d-b)]);
       else{let[x0,y0,x1,y1]=[r0[0],r0[1],r0[0]+r0[2],r0[1]+r0[3]];const ddx=c-a,ddy=d-b;
         if(m==='move'){const w=x1-x0,h=y1-y0;x0=Math.min(Math.max(0,x0+ddx),S.W-w);y0=Math.min(Math.max(0,y0+ddy),S.H-h);x1=x0+w;y1=y0+h}
         else{if(m.includes('l'))x0+=ddx;if(m.includes('r'))x1+=ddx;if(m.includes('t'))y0+=ddy;if(m.includes('b'))y1+=ddy}
-        S.roi=clampRoi([Math.min(x0,x1),Math.min(y0,y1),Math.abs(x1-x0),Math.abs(y1-y0)])}}}
-  else if(S.mode==='roi'){const m=roiMode(e.offsetX,e.offsetY);cv.style.cursor=m==='move'?'move':m==='new'?'crosshair':(/[lr]/.test(m)&&/[tb]/.test(m)?(m==='lt'||m==='rb'?'nwse-resize':'nesw-resize'):/[lr]/.test(m)?'ew-resize':'ns-resize')}
+        nr=clampRoi([Math.min(x0,x1),Math.min(y0,y1),Math.abs(x1-x0),Math.abs(y1-y0)])}
+      if(drag.crop)S.cropSel=nr;else S.roi=nr}}
+  else if(S.mode==='roi'||S.mode==='crop'){const m=roiMode(e.offsetX,e.offsetY,S.mode==='crop'?S.cropSel:S.roi);cv.style.cursor=m==='move'?'move':m==='new'?'crosshair':(/[lr]/.test(m)&&/[tb]/.test(m)?(m==='lt'||m==='rb'?'nwse-resize':'nesw-resize'):/[lr]/.test(m)?'ew-resize':'ns-resize')}
   else if(S.mode==='pan')cv.style.cursor=hitLine(e.offsetX,e.offsetY)?'pointer':'';
   if(S.mode==='trace'&&S.cur.length)updCur();
   else if(S.mode==='calib'&&S.calib.length===1)hud(fmt(Math.hypot(S.mouse[0]-S.calib[0][0],S.mouse[1]-S.calib[0][1]),1)+' px');
@@ -282,6 +329,7 @@ cv.addEventListener('pointermove',e=>{
 cv.addEventListener('pointerup',e=>{
   const d=drag;drag=null;if(!d||!S.img)return;
   if(d.pan){if(!d.moved&&d.btn===0&&S.mode==='pan')clickLine(e.offsetX,e.offsetY);return}
+  if(d.crop)return;
   if(d.roi){if(d.moved&&S.roi){S.rois.set(S.name,{roi:S.roi,src:'手動で指定'});setMode('pan');run()}return}
   if(d.moved)return;
   const p=toImg(e.offsetX,e.offsetY);
@@ -297,7 +345,7 @@ cv.addEventListener('pointerleave',()=>{S.mouse=null;draw()});
 cv.addEventListener('wheel',e=>{if(!S.img)return;e.preventDefault();const k=Math.exp(-e.deltaY*.0015),s=Math.min(40,Math.max(.02,S.v.s*k));
   const[ix,iy]=toImg(e.offsetX,e.offsetY);S.autoFit=false;S.v.s=s;S.v.x=e.offsetX-ix*s;S.v.y=e.offsetY-iy*s;draw()},{passive:false});
 /* 黄色の枠のどこにカーソルがあるか：辺（l r t b の組）/ move（内側）/ new（外側） */
-function roiMode(sx,sy){if(!S.roi)return'new';const[a,b]=toScr(S.roi[0],S.roi[1]),[c,d]=toScr(S.roi[0]+S.roi[2],S.roi[1]+S.roi[3]),t=7;
+function roiMode(sx,sy,R=S.roi){if(!R)return'new';const[a,b]=toScr(R[0],R[1]),[c,d]=toScr(R[0]+R[2],R[1]+R[3]),t=7;
   const iy=sy>b-t&&sy<d+t,ix=sx>a-t&&sx<c+t;let m='';
   if(iy&&Math.abs(sx-a)<=t)m+='l';else if(iy&&Math.abs(sx-c)<=t)m+='r';
   if(ix&&Math.abs(sy-b)<=t)m+='t';else if(ix&&Math.abs(sy-d)<=t)m+='b';
@@ -321,6 +369,7 @@ addEventListener('keydown',e=>{
   const k=e.key;
   if(k===' '){S.space=true;e.preventDefault();return}
   if(k==='Enter')finish();
+  else if(k==='Escape'&&S.mode==='crop')setMode('pan');
   else if(k==='Escape'){S.cur=[];S.calib=[];$('calibBox').hidden=true;updCur();draw()}
   else if(k==='Backspace'){e.preventDefault();if(S.cur.length){S.cur.pop();updCur();draw()}}
   else if((e.ctrlKey||e.metaKey)&&k==='z'){const i=S.rows.map(r=>r.img).lastIndexOf(S.name);if(i>=0){S.rows.splice(i,1);save();renderRows();draw()}}
@@ -366,7 +415,7 @@ function findBlue(){
   if(!spans.length)return null;const med=v=>{v.sort((x,y)=>x-y);const n=v.length;return n%2?v[n>>1]:(v[n/2-1]+v[n/2])/2};
   const L=med(spans.map(([a,b])=>b-a));if(L<50)return null;const top=med(spans.map(([a])=>a)),xc=best.x0+w/2;
   return{top:[xc,top],bottom:[xc,top+L],L,kind:'青テープ',box:[best.x0,best.y0,best.x1+1,best.y1+1]}}
-const croppedShot=()=>!!(S.mark&&S.mark.kind==='青テープ'&&S.mark.box&&S.mark.box[2]<.3*S.W);
+const croppedShot=()=>!!(S.mark&&S.mark.kind==='青テープ'&&S.mark.box&&Math.abs((S.mark.box[0]+S.mark.box[2])/2/S.W-.5)>.2);  /* テープが左右の端寄り */
 function findMark1(relative){
   const{W,H}=S,d=rgbaOf(),N=W*H,G=new Uint8Array(N),D=new Uint8Array(N);
   let dthr=77;
@@ -415,8 +464,9 @@ function detectTankCropped(tb){
   const{W,H}=S,d=rgbaOf(),lum=i=>(.299*d[4*i]+.587*d[4*i+1]+.114*d[4*i+2])/255;
   const med=a=>{const t=Array.from(a).sort((x,y)=>x-y);return t[t.length>>1]};
   const smooth=(a,k)=>{const o=new Float64Array(a.length);for(let y=0;y<a.length;y++){let t=0,c=0;for(let j=-k;j<=k;j++){const q=y+j;if(q>=0&&q<a.length){t+=a[q];c++}}o[y]=t/c}return o};
-  const inset=Math.max(3,Math.round(.006*W)),left=Math.round(tb[2])+inset;
-  const rm0=new Float64Array(H);for(let y=0;y<H;y++){let t=0,c=0;for(let x=left;x<W;x+=2){t+=lum(y*W+x);c++}rm0[y]=t/c}
+  const inset=Math.max(3,Math.round(.006*W)),tl=(tb[0]+tb[2])/2<W/2;  /* テープが水槽の左右どちらにあるか */
+  let left=tl?Math.round(tb[2])+inset:0;const rlim=tl?W:Math.round(tb[0])-inset;
+  const rm0=new Float64Array(H);for(let y=0;y<H;y++){let t=0,c=0;for(let x=left;x<rlim;x+=2){t+=lum(y*W+x);c++}rm0[y]=t/c}
   const rm=smooth(rm0,1);let y=0;while(y<Math.floor(.1*H)&&rm[y]>.6)y++;
   const top=y>0?y+3:Math.floor(.005*H);
   const b0=top+Math.floor(.4*H),bh=Math.max(1,Math.min(Math.floor(.3*H),H-b0)),band=new Uint8Array(W*bh);
@@ -424,8 +474,9 @@ function detectTankCropped(tb){
   const e=new Uint8Array(band.length),o=new Uint8Array(band.length);pass(band,e,W,bh,1,W,20,true);pass(e,o,W,bh,1,W,20,false);
   const ct=new Float64Array(W);for(let yy=0;yy<bh;yy++)for(let x=0;x<W;x++){const i=yy*W+x;ct[x]+=(band[i]-o[i])/255}
   for(let x=0;x<W;x++)ct[x]/=bh;
-  const th=Math.max(.1,5*med(ct));let rw=-1;for(let x=Math.ceil(.75*W);x<W;x++)if(ct[x]>th){rw=x;break}
-  const right=rw>=0?rw-inset:W-inset;
+  const th=Math.max(.1,5*med(ct));let right;
+  if(tl){let rw=-1;for(let x=Math.ceil(.7*W);x<W;x++)if(ct[x]>th){rw=x;break}right=rw>=0?rw-inset:W-inset}
+  else{let lw=-1;for(let x=Math.floor(.3*W);x>=0;x--)if(ct[x]>th){lw=x;break}left=lw>=0?lw+inset:inset;right=rlim}
   const in0=new Float64Array(H);for(let yy=0;yy<H;yy++){let t=0,c=0;for(let x=left;x<right;x+=2){t+=lum(yy*W+x);c++}in0[yy]=t/c}
   const inner=smooth(in0,2),start=top+Math.floor(.3*H),base=med(inner.subarray(top,start)),lim=Math.max(.6,base+.2);
   let k=start;while(k<H&&inner[k]<=lim)k++;const bottom=k-Math.max(3,Math.round(.004*H));
@@ -546,7 +597,7 @@ function analyze(){
     if(qt<minsz||(edge&&S.roi))for(let k=0;k<qt;k++)b[q[k]]=0}
   const mask=b.slice();
   thin(b,W,H);
-  const chains=trace(b,W),toPt=i=>[i%W+x0+.5,(i/W|0)+y0+.5];
+  const chains=bridgeGaps(trace(b,W),W,3*(S.pxmm>0?S.pxmm:.006*S.W)),toPt=i=>[i%W+x0+.5,(i/W|0)+y0+.5];
   const samp=c=>{const idx=[];for(let k=0;k<c.length;k+=step)idx.push(k);if(idx[idx.length-1]!==c.length-1)idx.push(c.length-1);return idx.map(k=>toPt(c[k]))};
   const lens=chains.map(c=>plen(samp(c)));
   const split=x0+W/2,picked=[];let total=0;
@@ -597,6 +648,38 @@ $('memSet').onclick=()=>{const a=S.auto;if(!a||!a.picked||!a.picked.some(p=>p.li
   const[bx,by,bw,bh]=a.box;for(const p of a.picked)if(p.line)S.mem[p.side]=[+((p.line.base[0]-bx)/bw).toFixed(4),+((p.line.base[1]-by)/bh).toFixed(4)];
   store.set('mem',S.mem);showMem();say('根元の位置を記憶しました。全画像を測り直します');remeasureAll()};
 $('memClr').onclick=()=>{S.mem={};store.set('mem',S.mem);showMem();say('根元の記憶を消しました。全画像を測り直します');remeasureAll()};
+/* 途切れた根をつなぎ直す（maxd px 以内）。
+   ①別々の塊の端点どうしが向かい合っている（根の向きとすき間の向きの差が 40° 以内）
+   ②上の塊の下端付近と下の塊の上端付近が、ほぼ縦に並んでいる（垂れ下がる根が横に切れた場合。端が根毛で二股でもよい）
+   交差しているだけの別の根や、横を向いた根毛はつながない */
+function bridgeGaps(chains,W,maxd){
+  if(!(maxd>0)||chains.length<2)return chains;
+  const XY=i=>[i%W,i/W|0],ends=new Map(),par=new Map();
+  const inc=k=>ends.set(k,(ends.get(k)||0)+1);
+  const find=a=>{if(!par.has(a))par.set(a,a);while(par.get(a)!==a){par.set(a,par.get(par.get(a)));a=par.get(a)}return a};
+  for(const c of chains){inc(c[0]);inc(c[c.length-1]);par.set(find(c[0]),find(c[c.length-1]))}
+  const tips=[];
+  for(const c of chains){if(c.length<6)continue;
+    for(const[e,bk]of[[c[0],c[Math.min(10,c.length-1)]],[c[c.length-1],c[Math.max(0,c.length-11)]]]){
+      if(ends.get(e)!==1)continue;const[ex,ey]=XY(e),[bx,by]=XY(bk),n=Math.hypot(ex-bx,ey-by);if(n>0)tips.push({p:e,x:ex,y:ey,dx:(ex-bx)/n,dy:(ey-by)/n})}}
+  const cosmax=Math.cos(40*Math.PI/180),tanmax=Math.tan(40*Math.PI/180),cand=[];
+  for(let i=0;i<tips.length;i++)for(let j=i+1;j<tips.length;j++){const a=tips[i],b=tips[j],d=Math.hypot(b.x-a.x,b.y-a.y);
+    if(!(d>0&&d<=maxd))continue;const gx=(b.x-a.x)/d,gy=(b.y-a.y)/d,ci=a.dx*gx+a.dy*gy,cj=-(b.dx*gx+b.dy*gy);
+    if(ci>=cosmax&&cj>=cosmax&&Math.abs(gy)>=.5)cand.push([d*(3-ci-cj),a.p,b.p])}  /* 横に近いすき間はつながない */
+  const comp=new Map();for(const c of chains){const r=find(c[0]);if(!comp.has(r))comp.set(r,[]);const L=comp.get(r);for(let k=0;k<c.length;k+=2)L.push(c[k])}
+  const info=[];for(const pts of comp.values()){let y0=1e9,y1=-1;for(const q of pts){const y=q/W|0;if(y<y0)y0=y;if(y>y1)y1=y}
+    if(y1-y0<.5*maxd)continue;info.push({bot:pts.filter(q=>(q/W|0)>=y1-.3*maxd),top:pts.filter(q=>(q/W|0)<=y0+.3*maxd)})}
+  for(let ia=0;ia<info.length;ia++)for(let ib=0;ib<info.length;ib++){if(ia===ib)continue;let best=null;
+    for(const a of info[ia].bot){const[ax,ay]=XY(a);for(const b of info[ib].top){const[bx,by]=XY(b),dy=by-ay,dx=bx-ax,d=Math.hypot(dx,dy);
+      if(dy>0&&d<=maxd&&Math.abs(dx)<=tanmax*dy&&(!best||d<best[0]))best=[d,a,b]}}
+    if(best)cand.push([best[0]*1.5,best[1],best[2]])}
+  const out=chains.slice();cand.sort((u,v)=>u[0]-v[0]);
+  for(const[,a,b]of cand){if(find(a)===find(b))continue;par.set(find(a),find(b));
+    for(const q of[a,b])if(!ends.get(q)){for(let k=0;k<out.length;k++){const c=out[k],h=c.indexOf(q);if(h>0&&h<c.length-1){out[k]=c.slice(0,h+1);out.push(c.slice(h));break}}ends.set(q,2)}
+    const[ax,ay]=XY(a),[bx,by]=XY(b),n=Math.max(Math.abs(bx-ax),Math.abs(by-ay))+1,seg=[];
+    for(let t=0;t<n;t++){const f=n>1?t/(n-1):0;seg.push(Math.round(ay+(by-ay)*f)*W+Math.round(ax+(bx-ax)*f))}
+    seg[0]=a;seg[seg.length-1]=b;out.push(seg)}
+  return out}
 /* 塊ごとに「根元（最も上の点）から最も遠い先端まで」の経路＝最も長い根を求める。側根やヒゲは無視される */
 function longest(chains,lens){
   const adj=new Map(),add=(a,b,L,k)=>{if(!adj.has(a))adj.set(a,[]);adj.get(a).push([b,L,k])};

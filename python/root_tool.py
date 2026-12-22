@@ -98,6 +98,7 @@ class App:
         self.vars = {k: tk.StringVar(value=f"{v:g}") for k, v in DEFAULTS.items() if isinstance(v, float)}
         self.threshold = tk.StringVar(value=DEFAULTS["threshold"])
         self.invert = tk.BooleanVar(value=False)
+        self.target = tk.StringVar(value="root")   # 測るもの: root=根 / leaf=葉（地上部）
         self.out_dir = tk.StringVar()
         self.out_csv = tk.BooleanVar(value=True)
         self.out_overlay = tk.BooleanVar(value=True)
@@ -166,6 +167,8 @@ class App:
         mid.rowconfigure(1, weight=1)
         tb = ttk.Frame(mid)
         tb.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 2))
+        self.btn_crop_tb = ttk.Button(tb, text="✂ 切り抜き", width=10, command=self.toggle_crop)
+        self.btn_crop_tb.pack(side="left", padx=(0, 6))
         ttk.Button(tb, text="全体表示", width=8, command=self.zoom_fit).pack(side="left")
         ttk.Button(tb, text="100%", width=6, command=self.zoom_100).pack(side="left", padx=2)
         ttk.Button(tb, text="＋", width=3, command=lambda: self.zoom_by(1.5)).pack(side="left")
@@ -207,6 +210,13 @@ class App:
         # 右: 結果と設定
         right = ttk.Frame(root)
         right.grid(row=0, column=2, sticky="ns", **pad)
+
+        tf = ttk.Frame(right)
+        tf.pack(fill="x", pady=(0, 6))
+        ttk.Label(tf, text="測るもの:", font=("", 11, "bold")).pack(side="left", padx=(2, 6))
+        for val, txt in (("root", "根（水中）"), ("leaf", "葉（地上部）")):
+            ttk.Radiobutton(tf, text=txt, value=val, variable=self.target,
+                            command=self.on_target).pack(side="left", padx=4)
 
         rf = ttk.LabelFrame(right, text="この画像の結果")
         rf.pack(fill="x", pady=(0, 6))
@@ -346,14 +356,15 @@ class App:
             mark_mm=s["mark_mm"], min_mm=s["min_mm"], top_band=s["top_pct"] / 100,
             background=int(s["background"]), blob=s["blob_pct"] / 100, blur=s["blur"],
             min_size=int(s["min_size"]), threshold=s["threshold"], invert=s["invert"], roi=roi,
-            crop=crop)
+            crop=crop, target=self.target.get())
 
     def collect_settings(self):
         s = self.conditions()
         return {"tool": APP_NAME, "version": 1, **s,
                 "output_dir": self.out_dir.get().strip(), "output_csv": self.out_csv.get(),
                 "output_overlay": self.out_overlay.get(), "copy_header": self.copy_header.get(),
-                "last_dir": self.last_dir, "base_memory": self.base_mem, "crop": self.crop}
+                "last_dir": self.last_dir, "base_memory": self.base_mem, "crop": self.crop,
+                "target": self.target.get()}
 
     def apply_settings(self, s):
         for k, var in self.vars.items():
@@ -366,6 +377,7 @@ class App:
         self.out_overlay.set(s.get("output_overlay", True))
         self.copy_header.set(s.get("copy_header", True))
         self.base_mem = {k: list(v) for k, v in (s.get("base_memory") or {}).items() if k in ("左", "右")}
+        self.target.set("leaf" if s.get("target") == "leaf" else "root")
         c = s.get("crop")
         self.crop = [float(v) for v in c] if c and len(c) == 4 else None
         if hasattr(self, "mem_label"):
@@ -377,7 +389,8 @@ class App:
     def reset_conditions(self):
         keep = {"output_dir": self.out_dir.get(), "output_csv": self.out_csv.get(),
                 "output_overlay": self.out_overlay.get(), "copy_header": self.copy_header.get(),
-                "last_dir": self.last_dir, "base_memory": self.base_mem, "crop": self.crop}
+                "last_dir": self.last_dir, "base_memory": self.base_mem, "crop": self.crop,
+                "target": self.target.get()}
         self.apply_settings({**DEFAULTS, **keep, "threshold": "otsu"})
 
     def save_last(self):
@@ -1117,7 +1130,8 @@ class App:
                 note = "クリックで選択" if best is not None else ""
             if best is None:
                 best, note = rl.pick_root(lines, side, d["split"], d["roi"], d["sel"],
-                                          self.base_mem.get(side), it["excl"])
+                                          None if self.target.get() == "leaf" else self.base_mem.get(side),
+                                          it["excl"])
                 if best is None and it["excl"]:
                     note += " (除外後)"
             row.update(length_px="", length_mm="", base_x="", base_y="", tip_x="", tip_y="", note=note)
@@ -1129,6 +1143,17 @@ class App:
                            base_x=int(best["base"][1]), base_y=int(best["base"][0]),
                            tip_x=int(best["tip"][1]), tip_y=int(best["tip"][0]))
         d["picked"] = picked
+
+    # ---------- 測るもの (根 / 葉) ----------
+    def on_target(self):
+        """根と葉では測り方が違うので、手で直した測定範囲と線の選び直しは捨てて全画像を測り直す。"""
+        self.fixed_roi = None
+        for it in self.items.values():
+            it.update(roi=None, force={}, excl=set())
+        self.save_last()
+        self.status.set("葉（地上部）を測ります。茎の付け根から葉先まで、葉の中心をたどります"
+                        if self.target.get() == "leaf" else "根を測ります")
+        self.enqueue(list(self.files))
 
     # ---------- 切り抜き (トリミング) ----------
     def toggle_crop(self):
@@ -1142,6 +1167,7 @@ class App:
             c = self.crop_of(self.items[self.cur]) if self.cur in self.items else self.crop
             self.crop_sel = rl.crop_box((self.img.size[1], self.img.size[0]), c) if c else None
         self.btn_crop.configure(text="やめる" if self.crop_mode else "切り抜く範囲を選ぶ")
+        self.btn_crop_tb.configure(text="✂ やめる" if self.crop_mode else "✂ 切り抜き")
         st = "normal" if self.crop_mode and self.crop_sel else "disabled"
         self.btn_crop_apply.configure(state=st)
         self.btn_crop_one.configure(state=st)
@@ -1167,6 +1193,7 @@ class App:
                   roi=None, force={}, excl=set())
         self.crop_mode = False
         self.btn_crop.configure(text="切り抜く範囲を選ぶ")
+        self.btn_crop_tb.configure(text="✂ 切り抜き")
         self.btn_crop_apply.configure(state="disabled")
         self.btn_crop_one.configure(state="disabled")
         self.show_crop()
@@ -1189,6 +1216,7 @@ class App:
         self.crop = crop
         self.crop_mode = False
         self.btn_crop.configure(text="切り抜く範囲を選ぶ")
+        self.btn_crop_tb.configure(text="✂ 切り抜き")
         self.btn_crop_apply.configure(state="disabled")
         self.btn_crop_one.configure(state="disabled")
         self.fixed_roi = None

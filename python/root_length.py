@@ -121,7 +121,7 @@ def load_image(path: Path) -> np.ndarray:
         return io.imread(path)
 
 
-def longest_paths(chains: list[np.ndarray], step: int) -> list[dict]:
+def longest_paths(chains: list[np.ndarray], step: int, from_bottom: bool = False) -> list[dict]:
     """つながった塊ごとに「根元から最も遠い先端まで」の経路を求める。
 
     根元は塊の中で最も上にある点（根は上から垂れ下がるため）。
@@ -156,7 +156,10 @@ def longest_paths(chains: list[np.ndarray], step: int) -> list[dict]:
             continue
         _, dist0, _ = sweep(s)
         done |= set(dist0)
-        a = min(dist0, key=lambda n: (n[0], n[1]))  # 最も上の点を根元とする
+        if from_bottom:  # 葉: 最も下の点（茎の付け根）を始点とする
+            a = max(dist0, key=lambda n: (n[0], -n[1]))
+        else:            # 根: 最も上の点を根元とする
+            a = min(dist0, key=lambda n: (n[0], n[1]))
         b, dist, prev = sweep(a)
         pts, v = [], b
         while v != a:  # b から a へ戻りながら点列をつなぐ
@@ -548,8 +551,11 @@ def analyze(path: Path, args) -> dict:
     if args.blur > 0:
         work = filters.gaussian(work, sigma=args.blur)
 
+    leaf = getattr(args, "target", "root") == "leaf"
     roi, roi_from = args.roi, ("指定" if args.roi else "画像全体")
-    if roi == "auto":
+    if roi == "auto" and leaf:   # 葉: 画像全体（切り抜いた範囲）から青いテープの部分だけ除く
+        roi, roi_from = leaf_area(W, H, mark), "自動"
+    elif roi == "auto":
         if cropped:
             roi, roi_from = detect_tank_cropped(gray, mark["box"]), "自動"
         else:
@@ -564,6 +570,8 @@ def analyze(path: Path, args) -> dict:
     x, y, w, h = roi if roi else (0, 0, W, H)
     x, y = max(0, x), max(0, y)
     w, h = min(w, W - x), min(h, H - y)
+    if leaf:
+        return _analyze_leaf(rgb, gray, args, (x, y, w, h), roi, roi_from, mark, f, (oy, ox), full_shape)
     sub = work[y:y + h, x:x + w]
     raw = sub
     if args.background > 0:  # 映り込みなどゆっくり変わる明るさを差し引き、細く明るいものだけ残す
@@ -620,6 +628,44 @@ def analyze(path: Path, args) -> dict:
     split = args.split * f if args.split is not None else x + w / 2
     return {"gray": gray, "sk": sk, "chains": chains, "thr": thr, "split": split, "roi": (x, y, w, h), "roi_from": roi_from, "mark": mark, "f": f,
             "off": (oy, ox), "full_shape": full_shape}
+
+
+def leaf_area(W, H, mark):
+    if not mark or mark.get("kind") != "青テープ":
+        return None
+    inset = max(3, int(0.006 * W))
+    b = mark["box"]
+    if (b[0] + b[2]) / 2 < W / 2:
+        left = min(W - 10, int(b[2]) + inset)
+        return left, 0, W - left, H
+    return 0, 0, max(10, int(b[0]) - inset), H
+
+
+def _analyze_leaf(rgb, gray, args, box, roi, roi_from, mark, f, off, full_shape):
+    """葉（地上部）: 緑の濃さ (2G−R−B) で葉と茎を抜き出し、輪郭をなめらかにして穴を埋め、中心線をとる。"""
+    from scipy import ndimage as ndi
+
+    x, y, w, h = box
+    c = rgb[y:y + h, x:x + w, :3].astype(float) / (255.0 if rgb.dtype == np.uint8 else 1.0)
+    r, g, b = c[..., 0], c[..., 1], c[..., 2]
+    e = np.where((g >= r) & (g >= b), (2 * g - r - b) / 2, 0.0)
+    if args.threshold == "otsu":
+        thr = max(12 / 255, float(filters.threshold_otsu(e)))
+    else:
+        thr = float(args.threshold) / 255.0
+    m = e > thr
+    m = ndi.binary_closing(np.pad(m, 3), structure=morphology.disk(2).astype(bool))[3:-3, 3:-3]
+    m = ndi.binary_fill_holes(m)
+    m = remove_small(m, 4 * args.min_size)
+    m[[0, -1], :] = False
+    m[:, [0, -1]] = False
+    sk_sub = morphology.skeletonize(m)
+    chains = [ch + (y, x) for ch in trace_chains(sk_sub)]
+    sk = np.zeros_like(gray, bool)
+    sk[y:y + h, x:x + w] = sk_sub
+    split = args.split * f if args.split is not None else x + w / 2
+    return {"gray": gray, "sk": sk, "chains": chains, "thr": thr, "split": split, "roi": (x, y, w, h),
+            "roi_from": roi_from, "mark": mark, "f": f, "off": off, "full_shape": full_shape}
 
 
 def prune_spurs(sk: np.ndarray, n: int) -> np.ndarray:
@@ -748,10 +794,10 @@ def pick_root(lines, side, split, roi, sel, mem=None, excl=()) -> tuple[dict | N
     return best, ("" if best else "検出なし")
 
 
-def _scaled(c: dict, k: float, off=(0, 0)) -> dict:
+def _scaled(c: dict, k: float, off=(0, 0), leaf: bool = False) -> dict:
     path = np.asarray(c["path"], float) * k + np.asarray(off, float)
-    return {"length": float(c["length"]) * k, "path": path, "base": path[0], "tip": path[-1],
-            "depth": float(path[:, 0].max() - path[0, 0])}
+    depth = path[0, 0] - path[:, 0].min() if leaf else path[:, 0].max() - path[0, 0]  # 葉は上へ、根は下へ伸びた高さ
+    return {"length": float(c["length"]) * k, "path": path, "base": path[0], "tip": path[-1], "depth": float(depth)}
 
 
 def root_list(name, cands, picked, split, mm) -> list[dict]:
@@ -797,17 +843,19 @@ def measure_image(path: Path, args) -> dict:
     extra = {"mark_px": mark_px, "px_per_mm": round(scale, 4) if scale else "",
              "mm_per_px": round(1 / scale, 5) if scale else "", "scale_from": source}
     rows, picked, cands, lines = [], [], [], []
-    sel = {"min_px": min_px, "band": roi[1] + roi[3] * args.top_band if args.top_band > 0 else float("inf"),
+    leaf = getattr(args, "target", "root") == "leaf"
+    sel = {"min_px": min_px,
+           "band": roi[1] + roi[3] * args.top_band if args.top_band > 0 and not leaf else float("inf"),
            "min_depth": getattr(args, "min_depth", 0.25), "radius": getattr(args, "base_radius", 0.08)}
     if args.mode == "total":
         L = sum(chain_length(ch, args.step) for ch in res["chains"]) * k
         rows.append({"file": path.name, "length_px": round(L, 1), "length_mm": mm(L), **extra, "threshold": thr255})
     else:
-        lines = [_scaled(c, k, (oy, ox)) for c in longest_paths(res["chains"], args.step)]
+        lines = [_scaled(c, k, (oy, ox), leaf) for c in longest_paths(res["chains"], args.step, leaf)]
         lines = [c for c in lines if c["length"] >= max(15.0, min_px * 0.3)]
         cands = [c for c in lines if c["length"] >= min_px and c["depth"] >= sel["min_depth"] * c["length"]
                  and c["base"][0] <= sel["band"]]
-        mems = getattr(args, "bases", None) or {}
+        mems = {} if leaf else (getattr(args, "bases", None) or {})
         for side in ("左", "右"):
             best, note = pick_root(lines, side, split, roi, sel, mems.get(side))
             row = {"file": path.name, "side": side, "length_px": "", "length_mm": "", **extra,
@@ -853,6 +901,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--hair", type=int, default=-1,
                     help="根毛を消す強さ(px)。この半径より細いものを消してから中心線をとる。0で無効、"
                          "-1=自動（青テープの写真では 2、それ以外は無効）")
+    ap.add_argument("--target", choices=["root", "leaf"], default="root",
+                    help="測るもの: root=根（水中、上から垂れる） / leaf=葉（地上部、下の茎の付け根から葉先まで、葉の中心をたどる）")
     ap.add_argument("--gap", type=float, default=3.0,
                     help="途切れた根をつなぐ最大のすき間(mm)。向きがそろった端どうしだけつなぐ。0で無効")
     ap.add_argument("--hyst", type=float, default=0,

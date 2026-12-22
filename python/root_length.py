@@ -408,8 +408,9 @@ def detect_tank_cropped(gray: np.ndarray, tape_box) -> tuple[int, int, int, int]
     left = int(tape_box[2]) + inset if tape_left else 0
     right_lim = W if tape_left else int(tape_box[0]) - inset
     rm = ndi.uniform_filter1d(gray[:, left:right_lim].mean(1), 3)
-    y = 0
-    while y < int(0.1 * H) and rm[y] > 0.6:
+    bar = find_bar(gray)   # 葉も写っている写真: 白いバー（水槽の縁）の下から測る
+    y = y_start = bar[1] if bar and bar[1] < 0.6 * H else 0
+    while y < y_start + int(0.1 * H) and rm[y] > 0.6:
         y += 1
     top = y + 3 if y > 0 else int(0.005 * H)
     # 右: 根の少ない中ほどの高さで、縦に長い明るい線（ガラス）が強く出る列
@@ -554,7 +555,7 @@ def analyze(path: Path, args) -> dict:
     leaf = getattr(args, "target", "root") == "leaf"
     roi, roi_from = args.roi, ("指定" if args.roi else "画像全体")
     if roi == "auto" and leaf:   # 葉: 画像全体（切り抜いた範囲）から青いテープの部分だけ除く
-        roi, roi_from = leaf_area(W, H, mark), "自動"
+        roi, roi_from = leaf_area(W, H, mark, gray), "自動"
     elif roi == "auto":
         if cropped:
             roi, roi_from = detect_tank_cropped(gray, mark["box"]), "自動"
@@ -630,15 +631,38 @@ def analyze(path: Path, args) -> dict:
             "off": (oy, ox), "full_shape": full_shape}
 
 
-def leaf_area(W, H, mark):
-    if not mark or mark.get("kind") != "青テープ":
-        return None
+def find_bar(gray: np.ndarray):
+    """葉（上）と水槽（下）を分ける白いバー（水槽の縁）を探す。横いっぱいに明るい行のまとまり。(上端, 下端) か None。"""
+    H, W = gray.shape
+    rows = (gray[:, int(0.1 * W):int(0.9 * W)] > 0.6).mean(1)
+    y, need = 0, max(3, int(0.008 * H))
+    while y < H:
+        if rows[y] > 0.8:
+            y0 = y
+            while y < H and rows[y] > 0.8:
+                y += 1
+            if y - y0 >= need and 0.1 * H <= y0 <= 0.7 * H:
+                return y0, y
+        y += 1
+    return None
+
+
+def leaf_area(W, H, mark, gray=None):
+    """葉を測る範囲: 白いバーがあればその上だけ。青いテープが範囲にかかっていれば、その部分を除く。"""
     inset = max(3, int(0.006 * W))
-    b = mark["box"]
-    if (b[0] + b[2]) / 2 < W / 2:
-        left = min(W - 10, int(b[2]) + inset)
-        return left, 0, W - left, H
-    return 0, 0, max(10, int(b[0]) - inset), H
+    top, bottom, left, right = 0, H, 0, W
+    bar = find_bar(gray) if gray is not None else None
+    if bar:
+        bottom = bar[0] - inset
+    if mark and mark.get("kind") == "青テープ" and mark["box"][1] < bottom:
+        b = mark["box"]
+        if (b[0] + b[2]) / 2 < W / 2:
+            left = min(W - 10, int(b[2]) + inset)
+        else:
+            right = max(10, int(b[0]) - inset)
+    if not bar and left == 0 and right == W:
+        return None
+    return left, top, right - left, bottom - top
 
 
 def _analyze_leaf(rgb, gray, args, box, roi, roi_from, mark, f, off, full_shape):
@@ -660,7 +684,11 @@ def _analyze_leaf(rgb, gray, args, box, roi, roi_from, mark, f, off, full_shape)
     m[[0, -1], :] = False
     m[:, [0, -1]] = False
     sk_sub = morphology.skeletonize(m)
-    chains = [ch + (y, x) for ch in trace_chains(sk_sub)]
+    chains = trace_chains(sk_sub)
+    gap = getattr(args, "gap", 3.0)
+    if gap > 0:  # 細い葉が途中で切れたときにつなぎ直す
+        chains = bridge_gaps(chains, gap * (mark["px_per_mm"] if mark else 0.006 * gray.shape[1]))
+    chains = [ch + (y, x) for ch in chains]
     sk = np.zeros_like(gray, bool)
     sk[y:y + h, x:x + w] = sk_sub
     split = args.split * f if args.split is not None else x + w / 2
@@ -789,7 +817,7 @@ def pick_root(lines, side, split, roi, sel, mem=None, excl=()) -> tuple[dict | N
         best = max(near, key=lambda c: c["length"], default=None)
         return best, ("" if best else "記憶した根元の近くに根がない")
     on_side = (lambda c: c["base"][1] < split) if side == "左" else (lambda c: c["base"][1] >= split)
-    cs = [c for c in lines if ok(c) and on_side(c) and c["base"][0] <= sel["band"]]
+    cs = [c for c in lines if ok(c) and on_side(c) and sel.get("low", -1) <= c["base"][0] <= sel["band"]]
     best = max(cs, key=lambda c: c["length"], default=None)
     return best, ("" if best else "検出なし")
 
@@ -846,6 +874,7 @@ def measure_image(path: Path, args) -> dict:
     leaf = getattr(args, "target", "root") == "leaf"
     sel = {"min_px": min_px,
            "band": roi[1] + roi[3] * args.top_band if args.top_band > 0 and not leaf else float("inf"),
+           "low": roi[1] + roi[3] * 0.75 if leaf else -1.0,   # 葉: 茎の付け根は範囲の下の方にある
            "min_depth": getattr(args, "min_depth", 0.25), "radius": getattr(args, "base_radius", 0.08)}
     if args.mode == "total":
         L = sum(chain_length(ch, args.step) for ch in res["chains"]) * k
@@ -854,7 +883,7 @@ def measure_image(path: Path, args) -> dict:
         lines = [_scaled(c, k, (oy, ox), leaf) for c in longest_paths(res["chains"], args.step, leaf)]
         lines = [c for c in lines if c["length"] >= max(15.0, min_px * 0.3)]
         cands = [c for c in lines if c["length"] >= min_px and c["depth"] >= sel["min_depth"] * c["length"]
-                 and c["base"][0] <= sel["band"]]
+                 and sel["low"] <= c["base"][0] <= sel["band"]]
         mems = {} if leaf else (getattr(args, "bases", None) or {})
         for side in ("左", "右"):
             best, note = pick_root(lines, side, split, roi, sel, mems.get(side))

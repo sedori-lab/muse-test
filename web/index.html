@@ -468,9 +468,15 @@ $('autoroi').onclick=()=>{if(!S.img)return;S.rois.delete(S.name);const r=detectT
    上：白いバーの下にある水面・縁の明るい横線のすぐ下／左右：細く明るい縦線（ガラス）のすぐ内側／下：水槽の内側だけで見て急に明るくなる行（底）のすぐ上 */
 function detectTank(){if(LEAF())return detectLeafArea();return croppedShot()?detectTankCropped(S.mark.box):detectTankFull()}
 /* 葉：画像全体（切り抜いた範囲）から、青いテープの部分だけ除く */
-function detectLeafArea(){const m=S.mark;if(!m||m.kind!=='青テープ'||!m.box)return null;const{W,H}=S,inset=Math.max(3,Math.round(.006*W)),b=m.box;
-  if((b[0]+b[2])/2<W/2){const l=Math.min(W-10,Math.round(b[2])+inset);return[l,0,W-l,H]}
-  const r=Math.max(10,Math.round(b[0])-inset);return[0,0,r,H]}
+/* 葉（上）と水槽（下）を分ける白いバー（水槽の縁）：横いっぱいに明るい行のまとまり。[上端, 下端] か null */
+function findBar(){const{W,H}=S,d=rgbaOf(),xa=Math.floor(.1*W),xb=Math.floor(.9*W),need=Math.max(3,Math.floor(.008*H));
+  const row=y=>{let c=0,n=0;for(let x=xa;x<xb;x+=2){const i=4*(y*W+x);if(.299*d[i]+.587*d[i+1]+.114*d[i+2]>153)c++;n++}return c/n};
+  for(let y=0;y<H;y++){if(row(y)>.8){const y0=y;while(y<H&&row(y)>.8)y++;if(y-y0>=need&&y0>=.1*H&&y0<=.7*H)return[y0,y]}}return null}
+/* 葉を測る範囲：白いバーがあればその上だけ。青いテープが範囲にかかっていれば、その部分を除く */
+function detectLeafArea(){const{W,H}=S,m=S.mark,inset=Math.max(3,Math.round(.006*W)),bar=findBar();let l=0,r=W,b=H;
+  if(bar)b=bar[0]-inset;
+  if(m&&m.kind==='青テープ'&&m.box&&m.box[1]<b){if((m.box[0]+m.box[2])/2<W/2)l=Math.min(W-10,Math.round(m.box[2])+inset);else r=Math.max(10,Math.round(m.box[0])-inset)}
+  if(!bar&&l===0&&r===W)return null;return[l,0,r-l,b]}
 /* 水槽だけにトリミングし、左に青いテープを貼った写真用。左：テープの右端のすぐ右／上：画像上端の明るい帯（縁）のすぐ下／
    右：右のガラスの縦線のすぐ内側／下：水槽の底（急に明るくなる行）のすぐ上 */
 function detectTankCropped(tb){
@@ -480,7 +486,8 @@ function detectTankCropped(tb){
   const inset=Math.max(3,Math.round(.006*W)),tl=(tb[0]+tb[2])/2<W/2;  /* テープが水槽の左右どちらにあるか */
   let left=tl?Math.round(tb[2])+inset:0;const rlim=tl?W:Math.round(tb[0])-inset;
   const rm0=new Float64Array(H);for(let y=0;y<H;y++){let t=0,c=0;for(let x=left;x<rlim;x+=2){t+=lum(y*W+x);c++}rm0[y]=t/c}
-  const rm=smooth(rm0,1);let y=0;while(y<Math.floor(.1*H)&&rm[y]>.6)y++;
+  const rm=smooth(rm0,1),bar=findBar(),y0=bar&&bar[1]<.6*H?bar[1]:0;let y=y0;  /* 葉も写っている写真は白いバーの下から */
+  while(y<y0+Math.floor(.1*H)&&rm[y]>.6)y++;
   const top=y>0?y+3:Math.floor(.005*H);
   const b0=top+Math.floor(.4*H),bh=Math.max(1,Math.min(Math.floor(.3*H),H-b0)),band=new Uint8Array(W*bh);
   for(let yy=0;yy<bh;yy++)for(let x=0;x<W;x++)band[yy*W+x]=lum((b0+yy)*W+x)*255;
@@ -626,7 +633,7 @@ function analyze(){
     if(qt<(leaf?4*minsz:minsz)||(edge&&S.roi&&!leaf))for(let k=0;k<qt;k++)b[q[k]]=0}
   const mask=b.slice();
   thin(b,W,H);
-  const chains=leaf?trace(b,W):bridgeGaps(trace(b,W),W,3*(S.pxmm>0?S.pxmm:.006*S.W)),toPt=i=>[i%W+x0+.5,(i/W|0)+y0+.5];
+  const chains=bridgeGaps(trace(b,W),W,3*(S.pxmm>0?S.pxmm:.006*S.W)),toPt=i=>[i%W+x0+.5,(i/W|0)+y0+.5];
   const samp=c=>{const idx=[];for(let k=0;k<c.length;k+=step)idx.push(k);if(idx[idx.length-1]!==c.length-1)idx.push(c.length-1);return idx.map(k=>toPt(c[k]))};
   const lens=chains.map(c=>plen(samp(c)));
   const split=x0+W/2,picked=[];let total=0;
@@ -654,7 +661,7 @@ function choose(redraw=true){const a=S.auto;if(!a||a.mode==='total')return;
     if(!best){const m=LEAF()?null:S.mem[side];
       if(m){const mx=bx+m[0]*bw,my=by+m[1]*bh,R=.08*bw;best=longestOf(a.lines.filter(c=>ok(c)&&Math.hypot(c.base[0]-mx,c.base[1]-my)<=R));
         if(!best)note='記憶した根元の近くに根がない'}
-      else best=longestOf(a.lines.filter(c=>ok(c)&&(side==='左'?c.base[0]<a.split:c.base[0]>=a.split)&&(LEAF()||c.base[1]<=a.sel.band)))}
+      else best=longestOf(a.lines.filter(c=>ok(c)&&(side==='左'?c.base[0]<a.split:c.base[0]>=a.split)&&(LEAF()?c.base[1]>=by+.75*bh:c.base[1]<=a.sel.band)))}  /* 葉：茎の付け根は範囲の下の方 */
     return best?{side,len:best.len,pts:best.pts,line:best,manual}:{side,len:null,pts:null,note}});
   if(redraw){commitRows();showAuto();draw()}
 }

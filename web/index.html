@@ -295,6 +295,9 @@ function draw(){
     const[a,b]=toScr(...r.pts[r.pts.length-1]);const t=r.name;const w=ctx.measureText(t).width+8;
     ctx.fillStyle='#000b';ctx.fillRect(a+6,b-9,w,18);ctx.fillStyle=sel?'#fff':'#9be7a1';ctx.fillText(t,a+10,b+4)}
   if(S.stroke&&S.stroke.length>1){line(S.stroke,'#000a',6);line(S.stroke,'#ffe14a',2.5,[6,4])}
+  if(S.mode==='snap')for(const r of snapRows()){const g=drag&&drag.handle&&drag.handle.row===r?drag.g:r.guide;
+    line(g,'#ffe14a88',1.5,[4,4]);
+    for(let i=0;i<g.length;i++){const[a,b]=toScr(...g[i]);ctx.fillStyle=i===0?'#ffe14a':'#fff';ctx.strokeStyle='#000';ctx.lineWidth=1.5;ctx.beginPath();ctx.arc(a,b,i===0?5.5:4.5,0,7);ctx.fill();ctx.stroke()}}
   if(S.cur.length){const p=S.mouse&&S.mode==='trace'?[...S.cur,S.mouse]:S.cur;line(p,'#000a',4.5);line(p,'#b7ff6a',2);dots(S.cur,'#b7ff6a')}
   if(S.mark){const[t,b]=[S.mark.top,S.mark.bottom],x=t[0],L=[[x-60,t[1]],[x+20,t[1]]],B=[[x-60,b[1]],[x+20,b[1]]],V=[[x-35,t[1]],[x-35,b[1]]];
     for(const q of[L,B,V]){line(q,'#000a',5);line(q,'#4ee6ff',2.5)}}
@@ -310,7 +313,7 @@ function setMode(m){const was=S.mode;
   S.mode=m;document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===m));
   if(m!=='trace')S.cur=[];if(m!=='calib'){S.calib=[];$('calibBox').hidden=true}
   stage.style.cursor=m==='pan'?'grab':'crosshair';
-  if(m==='snap')$('toolTip').textContent='根（葉）の根元から先端まで、大まかにドラッグでなぞる → 近くの中心線に吸い付けて測ります（右ドラッグで移動）';
+  if(m==='snap')$('toolTip').textContent='根元から先端まで大まかにドラッグ → 中心線に吸い付けて測る。直すとき：白い点をドラッグ／線の一部をなぞり直す／点をダブルクリックで削除（右ドラッグで移動）';
   else if(m!=='crop')$('toolTip').textContent='ドラッグで移動・ホイールで拡大・線をクリックで採用／除外';
   updCur();draw()}
 document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
@@ -318,7 +321,9 @@ let drag=null;
 cv.addEventListener('contextmenu',e=>e.preventDefault());
 cv.addEventListener('pointerdown',e=>{
   if(!S.img)return;cv.setPointerCapture(e.pointerId);
-  if(S.mode==='snap'&&e.button===0&&!S.space){S.stroke=[toImg(e.offsetX,e.offsetY)];drag={snap:true};return}
+  if(S.mode==='snap'&&e.button===0&&!S.space){const h=hitHandle(e.offsetX,e.offsetY);
+    if(h){drag={handle:h,g:h.row.guide.map(q=>q.slice())};return}
+    S.stroke=[toImg(e.offsetX,e.offsetY)];drag={snap:true};return}
   const pan=e.button===1||e.button===2||S.space||S.mode==='pan';
   const rect=S.mode==='crop'?S.cropSel:S.roi,edit=!pan&&(S.mode==='roi'||S.mode==='crop');
   drag={x:e.offsetX,y:e.offsetY,vx:S.v.x,vy:S.v.y,pan,moved:false,btn:e.button,crop:S.mode==='crop',roi:edit?toImg(e.offsetX,e.offsetY):null,
@@ -326,6 +331,8 @@ cv.addEventListener('pointerdown',e=>{
 });
 cv.addEventListener('pointermove',e=>{
   if(!S.img)return;S.mouse=toImg(e.offsetX,e.offsetY);
+  if(drag&&drag.handle){drag.g[drag.handle.i]=S.mouse;drag.moved=true;draw();return}
+  if(S.mode==='snap'&&!drag)cv.style.cursor=hitHandle(e.offsetX,e.offsetY)?'move':'crosshair';
   if(drag&&drag.snap){const q=S.mouse,l=S.stroke[S.stroke.length-1];if(Math.hypot(q[0]-l[0],q[1]-l[1])*S.v.s>=3)S.stroke.push(q);draw();return}
   if(drag){const dx=e.offsetX-drag.x,dy=e.offsetY-drag.y;if(Math.hypot(dx,dy)>4)drag.moved=true;
     if(drag.pan){S.v.x=drag.vx+dx;S.v.y=drag.vy+dy;S.autoFit=false}
@@ -346,6 +353,7 @@ cv.addEventListener('pointermove',e=>{
 cv.addEventListener('pointerup',e=>{
   const d=drag;drag=null;if(!d||!S.img)return;
   if(d.snap){finishSnap();return}
+  if(d.handle){if(d.moved)applySnap(d.g,d.handle.row);return}
   if(d.pan){if(!d.moved&&d.btn===0&&S.mode==='pan')clickLine(e.offsetX,e.offsetY);return}
   if(d.crop)return;
   if(d.roi){if(d.moved&&S.roi){S.rois.set(S.name,{roi:S.roi,src:'手動で指定'});setMode('pan');run()}return}
@@ -358,7 +366,9 @@ cv.addEventListener('pointerup',e=>{
   else if(S.mode==='trace'||S.mode==='roi'){}
   draw();
 });
-cv.addEventListener('dblclick',e=>{if(S.mode==='trace')finish()});
+cv.addEventListener('dblclick',e=>{if(S.mode==='trace')finish();
+  else if(S.mode==='snap'){const h=hitHandle(e.offsetX,e.offsetY);   /* ハンドルをダブルクリックで消す（両端は消せない） */
+    if(h&&h.i>0&&h.i<h.row.guide.length-1){const g=h.row.guide.filter((_,i)=>i!==h.i);applySnap(g,h.row)}}});
 cv.addEventListener('pointerleave',()=>{S.mouse=null;draw()});
 cv.addEventListener('wheel',e=>{if(!S.img)return;e.preventDefault();const k=Math.exp(-e.deltaY*.0015),s=Math.min(40,Math.max(.02,S.v.s*k));
   const[ix,iy]=toImg(e.offsetX,e.offsetY);S.autoFit=false;S.v.s=s;S.v.x=e.offsetX-ix*s;S.v.y=e.offsetY-iy*s;draw()},{passive:false});
@@ -373,10 +383,9 @@ const clampRoi=([x,y,w,h])=>{x=Math.max(0,Math.round(x));y=Math.max(0,Math.round
 /* なぞって補正：人が大まかになぞった線の近く（幅 ±R）だけで、抽出した根（葉）の中心を通る最短の道をさがし、その長さを測る。
    根の画素の上は進みやすく（中心ほど進みやすい）、根でない所は進みにくくするので、なぞった線が多少ずれても根の中心に吸い付く。
    途切れた所はなぞった線に沿って渡る */
-function finishSnap(){const st=S.stroke;S.stroke=null;const a=S.auto;
-  if(!st||st.length<2||plen(st)*S.v.s<15){draw();return}
-  const R=Math.max(12,(S.pxmm>0?4*S.pxmm:30));   /* なぞった線から 4 mm 以内を探す */
-  let pts=null;
+const snapR=()=>Math.max(12,(S.pxmm>0?4*S.pxmm:30));   /* なぞった線から 4 mm 以内を探す */
+/* なぞった線 st の近くで、根（葉）の中心を通る道を返す。見つからなければ null */
+function snapPath(st){const a=S.auto,R=snapR();let pts=null;
   if(a&&a.mask){const[bx,by,bw,bh]=a.box,M=a.mask;
     let xa=1e9,ya=1e9,xb=-1e9,yb=-1e9;for(const[x,y]of st){xa=Math.min(xa,x);ya=Math.min(ya,y);xb=Math.max(xb,x);yb=Math.max(yb,y)}
     xa=Math.max(0,Math.floor(xa-R)-bx);ya=Math.max(0,Math.floor(ya-R)-by);xb=Math.min(bw-1,Math.ceil(xb+R)-bx);yb=Math.min(bh-1,Math.ceil(yb+R)-by);
@@ -407,11 +416,48 @@ function finishSnap(){const st=S.stroke;S.stroke=null;const a=S.auto;
         /* 画素の階段を均すため、5 点ごとの平均でなめらかにしてから測る */
         const sm=raw.map((_,i)=>{let sx=0,sy=0,c=0;for(let j=Math.max(0,i-3);j<=Math.min(raw.length-1,i+3);j++){sx+=raw[j][0];sy+=raw[j][1];c++}return[sx/c,sy/c]});
         const step=Math.max(1,+$('step').value||5);pts=[];for(let i=0;i<sm.length;i+=step)pts.push(sm[i]);if(pts[pts.length-1]!==sm[sm.length-1])pts.push(sm[sm.length-1])}}}
-  if(!pts){pts=st;say('近くに根（葉）が見つからないので、なぞった線そのものの長さにしました')}
+  return pts}
+/* 折れ線を、形を保ったまま点の少ない線にする（動かせる点＝ハンドルにする） */
+function simplify(pts,eps){if(pts.length<3)return pts.slice();
+  const keep=new Uint8Array(pts.length);keep[0]=keep[pts.length-1]=1;const st=[[0,pts.length-1]];
+  while(st.length){const[a,b]=st.pop();const[x1,y1]=pts[a],[x2,y2]=pts[b],L=Math.hypot(x2-x1,y2-y1)||1;let m=-1,md=eps;
+    for(let i=a+1;i<b;i++){const d=Math.abs((x2-x1)*(y1-pts[i][1])-(x1-pts[i][0])*(y2-y1))/L;if(d>md){md=d;m=i}}
+    if(m>0){keep[m]=1;st.push([a,m],[m,b])}}
+  return pts.filter((_,i)=>keep[i])}
+/* 点 p に最も近い折れ線 g 上の位置（根元からの道のり s と距離 d） */
+function nearOn(g,p){let best={d:1e9,i:0,s:0},acc=0;
+  for(let i=0;i<g.length-1;i++){const[x1,y1]=g[i],[x2,y2]=g[i+1],dx=x2-x1,dy=y2-y1,L2=dx*dx+dy*dy||1e-9,L=Math.sqrt(L2);
+    const t=Math.max(0,Math.min(1,((p[0]-x1)*dx+(p[1]-y1)*dy)/L2)),d=Math.hypot(x1+t*dx-p[0],y1+t*dy-p[1]);
+    if(d<best.d)best={d,i,s:acc+t*L};acc+=L}
+  best.total=acc;return best}
+/* 補正した線の一部をなぞり直したとき、なぞった部分だけを差し替えた新しいなぞり線を返す */
+function spliceGuide(g,st,E){let a=nearOn(g,st[0]),b=nearOn(g,st[st.length-1]);
+  if(a.d>E&&b.d>E)return null;
+  if(a.d>E){st=st.slice().reverse();[a,b]=[b,a]}
+  if(b.d<=E){if(a.s>b.s){st=st.slice().reverse();[a,b]=[b,a]}
+    return[...g.slice(0,a.i+1),...st,...g.slice(b.i+1)]}
+  /* 線の途中から外へなぞったときは、なぞった向きが線の先端向きなら先端側を、根元向きなら根元側を差し替える */
+  const[x1,y1]=g[a.i],[x2,y2]=g[a.i+1],q=st[st.length-1],dot=(q[0]-st[0][0])*(x2-x1)+(q[1]-st[0][1])*(y2-y1);
+  return dot>=0?[...g.slice(0,a.i+1),...st]:[...st.slice().reverse(),...g.slice(a.i+1)]}
+/* なぞり線 guide から測り、補正の行を作る（row があればその行を置き換える） */
+function applySnap(guide,row){let pts=snapPath(guide);
+  if(!pts){pts=guide;say('近くに根（葉）が見つからないので、なぞった線そのものの長さにしました')}
   const[bx2,,bw2]=roiBox(),side=(pts[0][0]<(S.auto?S.auto.split:bx2+bw2/2))?'左':'右',nm=LEAF()?side+'の葉':side;
-  S.rows=S.rows.filter(r=>!(r.img===S.name&&r.kind==='自動'&&r.name===nm)&&!(r.img===S.name&&r.kind==='補正'&&r.side===side));
-  S.rows.push({id:S.nextId++,img:S.name,name:nm,kind:'補正',side,pxmm:S.pxmm,src:(S.scales.get(S.name)||{}).src||'',px:plen(pts),pts:pts.map(([x,y])=>[+x.toFixed(1),+y.toFixed(1)])});
-  save();renderRows();showAuto();draw();const L=plen(pts);say(`${nm}：${S.pxmm>0?fmt(L/S.pxmm)+' mm':fmt(L,0)+' px'}（なぞって補正）。一覧の「補正」の行です。消すと自動の値に戻ります`)}
+  const g=simplify(guide,Math.max(2,S.pxmm>0?.5*S.pxmm:4)).map(([x,y])=>[+x.toFixed(1),+y.toFixed(1)]);
+  S.rows=S.rows.filter(r=>!(r.img===S.name&&r.kind==='自動'&&r.name===nm)&&!(r.img===S.name&&r.kind==='補正'&&(r.side===side||r===row)));
+  const nr={id:row?row.id:S.nextId++,img:S.name,name:nm,kind:'補正',side,pxmm:S.pxmm,src:(S.scales.get(S.name)||{}).src||'',px:plen(pts),
+    pts:pts.map(([x,y])=>[+x.toFixed(1),+y.toFixed(1)]),guide:g};
+  S.rows.push(nr);if(row&&row.side!==side&&S.auto)commitRows();
+  save();renderRows();showAuto();draw();const L=plen(pts);
+  say(`${nm}：${S.pxmm>0?fmt(L/S.pxmm)+' mm':fmt(L,0)+' px'}（${row?'直して測り直しました':'なぞって補正'}）。白い点をドラッグ、または線の一部をなぞり直すと直せます。一覧の「補正」の行を消すと自動の値に戻ります`)}
+const snapRows=()=>S.rows.filter(r=>r.img===S.name&&r.kind==='補正'&&r.guide);
+/* 画面上で (sx,sy) に近いハンドル */
+function hitHandle(sx,sy){for(const r of snapRows())for(let i=0;i<r.guide.length;i++){const[a,b]=toScr(...r.guide[i]);if(Math.hypot(a-sx,b-sy)<=8)return{row:r,i}}return null}
+function finishSnap(){const st=S.stroke;S.stroke=null;
+  if(!st||st.length<2||plen(st)*S.v.s<15){draw();return}
+  const E=Math.max(snapR(),12/S.v.s);
+  for(const r of snapRows()){const g=spliceGuide(r.guide,st,E);if(g){applySnap(g,r);return}}   /* 補正済みの線の上から始めたら、その部分のなぞり直し */
+  applySnap(st,null)}
 function updCur(){
   const p=S.mouse&&S.cur.length?[...S.cur,S.mouse]:S.cur,L=plen(p);
   $('curLen').innerHTML=S.pxmm>0?fmt(mm(L))+' <small>mm（'+fmt(L,1)+' px）</small>':fmt(L,1)+' <small>px（スケール未設定）</small>';
@@ -641,10 +687,25 @@ $('otsu').onclick=()=>{S.thrAuto=true;$('thrv').textContent='自動';S.img&&run(
 $('run').onclick=()=>run();
 function run(){if(!S.img)return;$('run').disabled=true;$('run').textContent='計算中…';setTimeout(()=>{try{analyze()}catch(err){say('解析に失敗しました: '+err.message)}$('run').disabled=false;$('run').textContent='再計算'},30)}
 /* 葉：緑の濃さ（2G−R−B）で葉と茎を抜き出す。青いテープや黒い紙・白い壁は 0 に近くなる */
-function leafPrep(){const d=rgbaOf(),[x0,y0,w,h]=roiBox(),sub=new Uint8Array(w*h);
-  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=4*((y0+y)*S.W+x0+x),r=d[i],g=d[i+1],b=d[i+2];
-    if(g>=r&&g>=b){const e=(2*g-r-b)/2;sub[y*w+x]=e>255?255:e}}
-  return{sub,raw:sub,x0,y0,w,h}}
+function leafPrep(){const d=rgbaOf(),[x0,y0,w,h]=roiBox(),sub=new Uint8Array(w*h),weak=new Uint8Array(w*h);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=4*((y0+y)*S.W+x0+x),r=d[i],g=d[i+1],b=d[i+2];let e=0;
+    if(g>=r&&g>=b){e=(2*g-r-b)/2;sub[y*w+x]=e>255?255:e}
+    /* 葉先は細く、色も薄く黄色っぽくなりやすいので、黄緑〜黄色も「弱い葉の色」として持っておく */
+    const yl=(g>=b&&r>=b)?.7*((r+g)/2-b):0;weak[y*w+x]=Math.min(255,Math.max(e,yl))}
+  return{sub,raw:sub,weak,x0,y0,w,h}}
+/* 中心線は葉先の手前（葉の幅の半分ほど）で止まるので、葉先の向きに葉の中を進んで本当の先端まで伸ばす。
+   path は測定範囲の中の画素の添字（根元→先端）。戻り値は伸ばした点（測定範囲の中の座標）と伸びた長さ */
+function extendTip(path,mask,dt,W,H,maxPx){if(path.length<6)return{pts:[],add:0};
+  const P=i=>[i%W+.5,(i/W|0)+.5];let p=P(path[path.length-1]);const q0=P(path[Math.max(0,path.length-12)]);
+  let vx=p[0]-q0[0],vy=p[1]-q0[1],n=Math.hypot(vx,vy);if(!n)return{pts:[],add:0};vx/=n;vy/=n;
+  const ok=(x,y)=>{const ix=Math.floor(x),iy=Math.floor(y);if(ix<1||iy<1||ix>=W-1||iy>=H-1)return-1;let best=-1;
+    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const j=(iy+dy)*W+ix+dx;if(mask[j])best=Math.max(best,dx||dy?0:dt[j])}return best};  /* 1 px の余裕 */
+  const pts=[];let L=0;
+  while(L<maxPx){let best=null;
+    for(const a of[0,.44,-.44,.87,-.87]){const c=Math.cos(a),s=Math.sin(a),ux=vx*c-vy*s,uy=vx*s+vy*c,sc=ok(p[0]+ux,p[1]+uy);
+      if(sc>=0){const score=sc-.3*Math.abs(a);if(!best||score>best[0])best=[score,ux,uy]}}
+    if(!best)break;p=[p[0]+best[1],p[1]+best[2]];vx=.7*vx+.3*best[1];vy=.7*vy+.3*best[2];n=Math.hypot(vx,vy);vx/=n;vy/=n;pts.push(p);L+=1}
+  return{pts,add:L}}
 /* 葉の輪郭をなめらかにし、葉の中の穴（光った所など）を埋める：中心線が葉の真ん中を通るように */
 function leafClean(b,W,H){const m=b.map(v=>v*255),c=filt(filt(m,W,H,2,false),W,H,2,true);for(let i=0;i<b.length;i++)b[i]=c[i]?1:0;
   const out=new Uint8Array(b.length),q=new Int32Array(b.length);let qt=0;
@@ -659,7 +720,10 @@ function analyze(){
   if(S.thrAuto){$('thr').value=thr;$('thrv').textContent=thr+' 自動'}
   const b=new Uint8Array(W*H);
   for(let y=1;y<H-1;y++)for(let x=1;x<W-1;x++){const i=y*W+x;if(sub[i]>thr)b[i]=1}
-  if(leaf)leafClean(b,W,H);
+  if(leaf){/* はっきり緑の所につながっている「弱い葉の色」の画素も葉に含める（細く薄い葉先を拾う） */
+    const lo=.5*thr,q=new Int32Array(W*H);let qt=0;for(let i=0;i<b.length;i++)if(b[i])q[qt++]=i;
+    for(let qh=0;qh<qt;qh++){const p=q[qh],x=p%W;if(x<1||x>=W-1)continue;for(const o of[-W-1,-W,-W+1,-1,1,W-1,W,W+1]){const n=p+o;if(n>W&&n<b.length-W&&!b[n]&&P.weak[n]>lo){b[n]=1;q[qt++]=n}}}
+    leafClean(b,W,H)}
   if(!leaf){
   /* 根よりずっと太い明るい塊（種を支えるスポンジなど）を取り除く */
   {const r=Math.max(3,Math.round(.004*S.W)),bin=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bin[i]=raw[i]>140?255:0;
@@ -693,7 +757,16 @@ function analyze(){
   if(mode!=='total'){
     const minpx=S.pxmm>0?(+$('minmm').value||0)*S.pxmm:60,band=(+$('band').value||0)>0?y0+H*(+$('band').value)/100:Infinity;
     const bandL=band-y0,baseOk=leaf?(x,y)=>y>=.75*H:(x,y)=>y<=bandL;
-    lines=longest(chains,lens,leaf,W/2,baseOk,Math.max(8,1.5*(S.pxmm||8))).map(c=>{const pts=samp(c.path);return{len:c.len,base:c.base,depth:c.depth,pts,key:pts[0].map(Math.round)+'/'+pts[pts.length-1].map(Math.round)}})
+    let dt=null;if(leaf){/* 葉の中の「縁からの距離」（葉先を伸ばすとき、葉の中心に近い方へ進むため） */
+      dt=new Float32Array(W*H);for(let i=0;i<dt.length;i++)dt[i]=mask[i]?1e9:0;
+      for(let y=0;y<H;y++)for(let x=0;x<W;x++){const i=y*W+x;if(!mask[i])continue;let v=dt[i];if(x)v=Math.min(v,dt[i-1]+1);if(y)v=Math.min(v,dt[i-W]+1);dt[i]=v}
+      for(let y=H-1;y>=0;y--)for(let x=W-1;x>=0;x--){const i=y*W+x;if(!mask[i])continue;let v=dt[i];if(x<W-1)v=Math.min(v,dt[i+1]+1);if(y<H-1)v=Math.min(v,dt[i+W]+1);dt[i]=v}}
+    const ppm=S.pxmm>0?S.pxmm:.006*S.W,abs=([x,y])=>[x+x0,y+y0];
+    lines=longest(chains,lens,leaf,W/2,baseOk,Math.max(8,1.5*(S.pxmm||8))).map(c=>{let pts=samp(c.path),len=c.len,base=c.base;
+      if(leaf){const t=extendTip(c.path,mask,dt,W,H,15*ppm),b=extendTip(c.path.slice().reverse(),mask,dt,W,H,3*ppm);   /* 葉先と茎の付け根まで伸ばす */
+        const tp=t.pts.filter((_,i)=>i%5===4||i===t.pts.length-1).map(abs),bp=b.pts.filter((_,i)=>i%5===4||i===b.pts.length-1).map(abs).reverse();
+        pts=[...bp,...pts,...tp];len+=t.add+b.add;if(bp.length)base=bp[0]}
+      return{len,base,depth:c.depth,pts,key:pts[0].map(Math.round)+'/'+pts[pts.length-1].map(Math.round)}})
       .filter(c=>c.len>=Math.max(15,.3*minpx));
     sel={minpx,band};
   }

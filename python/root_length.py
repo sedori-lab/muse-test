@@ -92,14 +92,15 @@ def chain_length(pts: np.ndarray, step: int) -> float:
     return float(np.hypot(d[:, 0], d[:, 1]).sum())
 
 
-def remove_small(mask: np.ndarray, min_size: int) -> np.ndarray:
-    """min_size 未満の塊を除去（scikit-image の新旧どちらの版でも動くように）。"""
+def remove_small(mask: np.ndarray, min_size: int, connectivity: int = 1) -> np.ndarray:
+    """min_size 未満の塊を除去（scikit-image の新旧どちらの版でも動くように）。
+    connectivity=2 なら斜めに接する画素も同じ塊とみなす（幅 1 px の斜めの葉先を消さないため）。"""
     if min_size <= 1:
         return mask
     try:
-        return morphology.remove_small_objects(mask, max_size=min_size - 1)
+        return morphology.remove_small_objects(mask, max_size=min_size - 1, connectivity=connectivity)
     except TypeError:
-        return morphology.remove_small_objects(mask, min_size=min_size)
+        return morphology.remove_small_objects(mask, min_size=min_size, connectivity=connectivity)
 
 
 def to_gray(img: np.ndarray) -> np.ndarray:
@@ -762,10 +763,16 @@ def _analyze_leaf(rgb, gray, args, box, roi, roi_from, mark, f, off, full_shape)
         thr = max(12 / 255, float(filters.threshold_otsu(e)))
     else:
         thr = float(args.threshold) / 255.0
-    m = e > thr
+    # 葉先は細く、色も薄く黄色っぽくなりやすい。はっきり緑の部分につながっている所だけ、
+    # 弱いしきい値（黄緑〜黄色も含む）で葉先まで拾う
+    yel = np.where((g >= b) & (r >= b), (r + g) / 2 - b, 0.0)
+    weak = np.maximum(e, 0.7 * yel)
+    lab, _ = ndi.label(weak > 0.5 * thr, structure=np.ones((3, 3), bool))   # 斜めにつながる細い葉先も 1 つとみなす
+    keep = np.unique(lab[(e > thr) & (lab > 0)])
+    m = np.isin(lab, keep) & (lab > 0) | (e > thr)
     m = ndi.binary_closing(np.pad(m, 3), structure=morphology.disk(2).astype(bool))[3:-3, 3:-3]
     m = ndi.binary_fill_holes(m)
-    m = remove_small(m, 4 * args.min_size)
+    m = remove_small(m, 4 * args.min_size, connectivity=2)
     m[[0, -1], :] = False
     m[:, [0, -1]] = False
     sk_sub = morphology.skeletonize(m)
@@ -844,6 +851,69 @@ def snap_trace(res: dict, stroke, step: int = 5, radius_mm: float = 4.0) -> dict
     d = np.diff(path, axis=0)
     L = float(np.hypot(d[:, 0], d[:, 1]).sum())
     return {"length": L, "path": path, "base": path[0], "tip": path[-1], "depth": 0.0}
+
+
+def simplify_line(pts, eps: float) -> np.ndarray:
+    """折れ線 (y, x) を、形を保ったまま点の少ない線にする（Douglas-Peucker）。補正線の「動かせる点」に使う。"""
+    pts = np.asarray(pts, float)
+    if len(pts) < 3:
+        return pts.copy()
+    keep = np.zeros(len(pts), bool)
+    keep[[0, -1]] = True
+    stack = [(0, len(pts) - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b - a < 2:
+            continue
+        p1, p2 = pts[a], pts[b]
+        v = p2 - p1
+        L = np.hypot(*v) or 1.0
+        seg = pts[a + 1:b]
+        d = np.abs(v[1] * (p1[0] - seg[:, 0]) - (p1[1] - seg[:, 1]) * v[0]) / L
+        i = int(np.argmax(d))
+        if d[i] > eps:
+            m = a + 1 + i
+            keep[m] = True
+            stack += [(a, m), (m, b)]
+    return pts[keep]
+
+
+def _near_on(g: np.ndarray, p) -> dict:
+    """点 p に最も近い折れ線 g 上の位置: 線分の番号 i、根元からの道のり s、距離 d。"""
+    best = {"d": 1e18, "i": 0, "s": 0.0}
+    acc = 0.0
+    for i in range(len(g) - 1):
+        a, b = g[i], g[i + 1]
+        v = b - a
+        L2 = float(v @ v) or 1e-9
+        t = min(1.0, max(0.0, float((np.asarray(p) - a) @ v) / L2))
+        d = float(np.hypot(*(a + t * v - p)))
+        if d < best["d"]:
+            best = {"d": d, "i": i, "s": acc + t * np.sqrt(L2)}
+        acc += np.sqrt(L2)
+    best["total"] = acc
+    return best
+
+
+def splice_guide(guide, stroke, E: float):
+    """補正した線 guide の一部をなぞり直したとき、なぞった部分だけを差し替えた線を返す。
+    なぞり始めも終わりも線から E 以上離れていれば None（別の新しい補正）。
+    線の上から外へなぞったときは、なぞった向きが先端向きなら先端側を、根元向きなら根元側を差し替える。"""
+    g = np.asarray(guide, float)
+    st = np.asarray(stroke, float)
+    a, b = _near_on(g, st[0]), _near_on(g, st[-1])
+    if a["d"] > E and b["d"] > E:
+        return None
+    if a["d"] > E:
+        st, a, b = st[::-1], b, a
+    if b["d"] <= E:
+        if a["s"] > b["s"]:
+            st, a, b = st[::-1], b, a
+        return np.vstack([g[:a["i"] + 1], st, g[b["i"] + 1:]])
+    v = g[a["i"] + 1] - g[a["i"]]
+    if float((st[-1] - st[0]) @ v) >= 0:
+        return np.vstack([g[:a["i"] + 1], st])
+    return np.vstack([st[::-1], g[a["i"] + 1:]])
 
 
 def prune_spurs(sk: np.ndarray, n: int) -> np.ndarray:
@@ -972,6 +1042,54 @@ def pick_root(lines, side, split, roi, sel, mem=None, excl=()) -> tuple[dict | N
     return best, ("" if best else "検出なし")
 
 
+def extend_tip(c: dict, mask: np.ndarray, oy: int, ox: int, max_px: float) -> dict:
+    """中心線は葉先の手前（葉の幅の半分ほど）で止まるので、葉先の向きに葉の中を進んで本当の先端まで伸ばす。
+    mask は測定範囲の中の葉の画素、(oy, ox) はその左上。進む向きは ±25°・±50° の中で、葉の中心に近い方を選ぶ。"""
+    from scipy import ndimage as ndi
+
+    path = np.asarray(c["path"], float)
+    if len(path) < 6:
+        return c
+    dt = ndi.distance_transform_edt(mask)
+    ok = ndi.binary_dilation(mask, np.ones((3, 3), bool))   # 幅 1 px の斜めの葉先でも途切れずにたどれるよう 1 px の余裕
+    H, W = mask.shape
+    p = path[-1] - (oy, ox)
+    v = p - (path[max(0, len(path) - 12)] - (oy, ox))
+    n = np.hypot(*v)
+    if n == 0:
+        return c
+    v /= n
+    ext, L = [], 0.0
+    rot = lambda u, a: np.array([u[0] * np.cos(a) - u[1] * np.sin(a), u[0] * np.sin(a) + u[1] * np.cos(a)])
+    while L < max_px:
+        best = None
+        for a in (0.0, 0.44, -0.44, 0.87, -0.87):
+            u = rot(v, a)
+            q = p + u
+            iy, ix = int(round(q[0])), int(round(q[1]))
+            if 0 <= iy < H and 0 <= ix < W and ok[iy, ix]:
+                score = dt[iy, ix] - 0.3 * abs(a)
+                if best is None or score > best[0]:
+                    best = (score, q, u)
+        if best is None:
+            break
+        p = best[1]
+        v = 0.7 * v + 0.3 * best[2]
+        v /= np.hypot(*v)
+        ext.append(p + (oy, ox))
+        L += 1.0
+    if not ext:
+        return c
+    ext = np.array(ext)
+    seg = np.vstack([path[-1:], ext])
+    add = float(np.hypot(*np.diff(seg, axis=0).T).sum())
+    out = dict(c)
+    out["path"] = np.vstack([path, ext[::max(1, len(ext) // 20)], ext[-1:]])
+    out["length"] = float(c["length"]) + add
+    out["tip"] = out["path"][-1]
+    return out
+
+
 def _scaled(c: dict, k: float, off=(0, 0), leaf: bool = False) -> dict:
     path = np.asarray(c["path"], float) * k + np.asarray(off, float)
     depth = path[0, 0] - path[:, 0].min() if leaf else path[:, 0].max() - path[0, 0]  # 葉は上へ、根は下へ伸びた高さ
@@ -1036,9 +1154,17 @@ def measure_image(path: Path, args) -> dict:
         else:
             band_w = ry + rh * args.top_band if args.top_band > 0 else float("inf")
             base_ok = lambda n: n[0] <= band_w
-        lines = [_scaled(c, k, (oy, ox), leaf)
-                 for c in longest_paths(res["chains"], args.step, leaf, res["split"], base_ok,
-                                        max(8.0, 1.5 * res["mark"]["px_per_mm"]) if res["mark"] else 12.0)]
+        paths = longest_paths(res["chains"], args.step, leaf, res["split"], base_ok,
+                              max(8.0, 1.5 * res["mark"]["px_per_mm"]) if res["mark"] else 12.0)
+        if leaf and res.get("mask") is not None:   # 葉先まで伸ばす（最大 15 mm）
+            ppm = res["mark"]["px_per_mm"] if res["mark"] else 0.006 * res["gray"].shape[1]
+            def both(c):   # 葉先と、茎の付け根（根元）の両方を伸ばす
+                c = extend_tip(c, res["mask"], ry, rx, 15 * ppm)
+                r = extend_tip({**c, "path": np.asarray(c["path"])[::-1]}, res["mask"], ry, rx, 3 * ppm)
+                return {**r, "path": np.asarray(r["path"])[::-1], "base": np.asarray(r["path"])[-1],
+                        "tip": np.asarray(r["path"])[0]}
+            paths = [both(c) for c in paths]
+        lines = [_scaled(c, k, (oy, ox), leaf) for c in paths]
         lines = [c for c in lines if c["length"] >= max(15.0, min_px * 0.3)]
         cands = [c for c in lines if c["length"] >= min_px and c["depth"] >= sel["min_depth"] * c["length"]
                  and sel["low"] <= c["base"][0] <= sel["band"]]

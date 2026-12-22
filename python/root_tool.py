@@ -97,6 +97,7 @@ class App:
         self.crop_label = tk.StringVar()
         self.snap_mode = False              # なぞって補正の最中
         self.stroke = None                  # なぞっている線 (画像の座標 (y, x) の列)
+        self.hdrag = None                   # 補正線の点を動かしている最中
 
         self.vars = {k: tk.StringVar(value=f"{v:g}") for k, v in DEFAULTS.items() if isinstance(v, float)}
         self.threshold = tk.StringVar(value=DEFAULTS["threshold"])
@@ -195,6 +196,7 @@ class App:
         c.bind("<ButtonPress-1>", self.on_press)
         c.bind("<B1-Motion>", self.on_motion)
         c.bind("<ButtonRelease-1>", self.on_release)
+        c.bind("<Double-Button-1>", self.on_double)
         for b in ("2", "3"):
             c.bind(f"<ButtonPress-{b}>", self.on_pan_start)
             c.bind(f"<B{b}-Motion>", self.on_pan)
@@ -829,6 +831,17 @@ class App:
             tx, ty = self._c(p["tip"][1], p["tip"][0])
             self._label(tx + 8, ty + 10, f"{p['side']} {self.length_text(rows.get(p['side']))}"
                         + (" mm" if rows[p["side"]]["length_mm"] != "" else ""), SIDE_COLORS[p["side"]])
+        if self.snap_mode:   # 補正線の動かせる点（黄色が根元）
+            for sn in it.get("snap", {}).values():
+                g = sn.get("guide")
+                if g is None or len(g) < 2:
+                    continue
+                c.create_line(*[v for y, x in g for v in self._c(x, y)], fill="#ffe14a", dash=(4, 4), tags="ov")
+                for i, (y, x) in enumerate(g):
+                    cx, cy = self._c(x, y)
+                    r = 5.5 if i == 0 else 4.5
+                    c.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#ffe14a" if i == 0 else "#ffffff",
+                                  outline="#000000", width=1.5, tags="ov")
 
     # ---------- 拡大・移動 ----------
     def zoom_by(self, factor, x=None, y=None):
@@ -952,6 +965,12 @@ class App:
         if self.img is None or self.cur is None:
             return
         if self.snap_mode:
+            h = self.hit_handle(e)
+            if h:
+                side, i = h
+                self.hdrag = {"side": side, "i": i, "g": np.array(self.items[self.cur]["snap"][side]["guide"], float),
+                              "moved": False}
+                return
             ix, iy = self._img_xy(e)
             self.stroke = [(iy, ix)]
             return
@@ -987,6 +1006,14 @@ class App:
         return int(round(x0)), int(round(y0)), int(round(x1 - x0)), int(round(y1 - y0))
 
     def on_motion(self, e):
+        if self.hdrag is not None:
+            ix, iy = self._img_xy(e)
+            self.hdrag["g"][self.hdrag["i"]] = (iy, ix)
+            self.hdrag["moved"] = True
+            self.canvas.delete("stroke")
+            self.canvas.create_line(*[v for y, x in self.hdrag["g"] for v in self._c(x, y)], fill="#ffe14a",
+                                    width=2, dash=(6, 4), tags="stroke")
+            return
         if self.snap_mode and self.stroke is not None:
             ix, iy = self._img_xy(e)
             ly, lx = self.stroke[-1]
@@ -1013,6 +1040,12 @@ class App:
                 var.set(str(v))
 
     def on_release(self, e):
+        if self.hdrag is not None:
+            hd, self.hdrag = self.hdrag, None
+            self.canvas.delete("stroke")
+            if hd["moved"]:
+                self.apply_guide(hd["g"], hd["side"])
+            return
         if self.snap_mode and self.stroke is not None:
             st, self.stroke = self.stroke, None
             self.canvas.delete("stroke")
@@ -1191,8 +1224,38 @@ class App:
             self.toggle_crop()
         self.snap_mode = not self.snap_mode
         self.btn_snap_tb.configure(text="✎ 補正をやめる" if self.snap_mode else "✎ なぞって補正")
-        self.status.set("根（葉）の根元から先端まで、大まかに左ドラッグでなぞってください。近くの中心線に吸い付けて測ります"
+        self.status.set("根（葉）の根元から先端まで、大まかに左ドラッグでなぞってください。近くの中心線に吸い付けて測ります。"
+                        "直すとき: 白い点をドラッグ／線の一部をなぞり直す／点をダブルクリックで削除"
                         "（右ドラッグで移動）。やめるときはもう一度ボタン" if self.snap_mode else "")
+        self.draw_overlay()
+
+    def snap_radius(self, d) -> float:
+        """なぞった線から探す幅 (元の画像の px)。4 mm。"""
+        return max(12.0, 4 * d["scale"]) if d.get("scale") else 30.0
+
+    def hit_handle(self, e):
+        """画面上でクリックした所に近い補正線の点 (側, 番号)。"""
+        it = self.items.get(self.cur)
+        if not it:
+            return None
+        for side, sn in it.get("snap", {}).items():
+            for i, (y, x) in enumerate(sn.get("guide", [])):
+                cx, cy = self._c(x, y)
+                if np.hypot(cx - e.x, cy - e.y) <= 8:
+                    return side, i
+        return None
+
+    def on_double(self, e):
+        """補正線の点をダブルクリックで消して測り直す（両端は消せない）。"""
+        if not self.snap_mode:
+            return
+        h = self.hit_handle(e)
+        if not h:
+            return
+        side, i = h
+        g = np.array(self.items[self.cur]["snap"][side]["guide"], float)
+        if 0 < i < len(g) - 1:
+            self.apply_guide(np.delete(g, i, axis=0), side)
 
     def finish_snap(self, stroke):
         it = self.items.get(self.cur)
@@ -1201,31 +1264,50 @@ class App:
             return
         if np.hypot(stroke[-1][0] - stroke[0][0], stroke[-1][1] - stroke[0][1]) * self.scale < 15 and len(stroke) < 6:
             return
+        E = max(self.snap_radius(d), 12 / self.scale)
+        for side, sn in list(it.get("snap", {}).items()):   # 補正済みの線の上から始めたら、その部分のなぞり直し
+            if sn.get("guide") is not None:
+                g = rl.splice_guide(sn["guide"], stroke, E)
+                if g is not None:
+                    self.apply_guide(g, side)
+                    return
+        self.apply_guide(np.array(stroke, float), None)
+
+    def apply_guide(self, guide, old_side):
+        """なぞり線 guide から根（葉）の中心に吸い付けて測り、その側の値を置き換える。"""
+        it = self.items.get(self.cur)
+        d = it["data"] if it else None
+        if not d:
+            return
+        guide = np.asarray(guide, float)
+        sn = None
         try:
             sr = d.get("snapres")
-            sn = None
             if sr:
                 m = np.unpackbits(sr["mask_bits"])[:int(np.prod(sr["mask_shape"]))].reshape(sr["mask_shape"]).astype(bool)
                 sn = rl.snap_trace({"mask": m, "f": sr["f"], "off": sr["off"], "roi": sr["roi"], "mark": sr["mark"],
-                                    "gray_w": sr["gray_w"]}, stroke)
+                                    "gray_w": sr["gray_w"]}, [tuple(q) for q in guide])
         except Exception as ex:   # 補正できなかったら、なぞった線をそのまま使う
-            sn = None
             print("snap failed:", ex, file=sys.stderr)
         if sn is None:
-            pa = np.array(stroke, float)
-            dd = np.diff(pa, axis=0)
-            sn = {"length": float(np.hypot(dd[:, 0], dd[:, 1]).sum()), "path": pa, "base": pa[0], "tip": pa[-1],
-                  "depth": 0.0}
+            dd = np.diff(guide, axis=0)
+            sn = {"length": float(np.hypot(dd[:, 0], dd[:, 1]).sum()), "path": guide, "base": guide[0],
+                  "tip": guide[-1], "depth": 0.0}
+        sn["guide"] = rl.simplify_line(guide, max(2.0, 0.5 * d["scale"]) if d.get("scale") else 4.0).round(1)
         side = "左" if sn["base"][1] < d["split"] else "右"
-        it.setdefault("snap", {})[side] = sn
+        snaps = it.setdefault("snap", {})
+        if old_side and old_side != side:
+            snaps.pop(old_side, None)
+        snaps[side] = sn
         self.apply_choice(it)
         self.update_row(self.cur)
         self.show_result()
         self.draw_overlay()
         row = next((r for r in d["rows"] if r.get("side") == side), None)
         if row:
-            self.status.set(f"{side}: {self.length_text(row)}{' mm' if row['length_mm'] != '' else ' px'}（なぞって補正）。"
-                            "元に戻すときは「根の選び直しを取り消す」")
+            self.status.set(f"{side}: {self.length_text(row)}{' mm' if row['length_mm'] != '' else ' px'}"
+                            f"（{'直して測り直しました' if old_side else 'なぞって補正'}）。直すとき: 白い点をドラッグ／線の一部をなぞり直す／"
+                            "点をダブルクリックで削除。元に戻すときは「根の選び直しを取り消す」")
 
     # ---------- 切り抜き (トリミング) ----------
     def toggle_crop(self):

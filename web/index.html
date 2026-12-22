@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>根の長さ測定</title>
-<meta name="claude:search" content="水中に垂らした植物の根の写真を読み込むだけで、左右それぞれ最も長い根の長さを mm で自動表示するブラウザツール。緑のテープに描いた 10 cm の印で画像ごとにスケールを決め、水槽の内側を自動で見つけ、根元から先端までを緑線で示す。結果は一覧にまとまり Excel に貼り付けられる。暗い作業画面に緑のアクセント。">
+<meta name="claude:search" content="水中に垂らした植物の根の写真を読み込むだけで、左右それぞれ最も長い根の長さを mm で自動表示するブラウザツール。水槽左の青いテープ（上端〜下端＝10 cm）または緑のテープに描いた 10 cm の印で画像ごとにスケールを決め、水槽の内側を自動で見つけ、根元から先端までを緑線で示す。結果は一覧にまとまり Excel に貼り付けられる。暗い作業画面に緑のアクセント。">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
@@ -120,7 +120,7 @@ tfoot td{font-weight:700;border-bottom:0}
       <div class="big" id="curLen" style="font-size:20px">0 <small>mm</small></div>
       <h3>スケール</h3>
       <div class="row"><label for="pxmm">1 mm =</label><input type="number" id="pxmm" step="0.01" min="0"><label>px</label></div>
-      <div class="row"><label for="markmm">テープの黒い印</label><input type="number" id="markmm" value="100" min="1" step="1" style="width:5.5em"><label>mm</label><button id="markbtn">印を探し直す</button></div>
+      <div class="row"><label for="markmm">10 cm の基準（青テープ）</label><input type="number" id="markmm" value="100" min="1" step="1" style="width:5.5em"><label>mm</label><button id="markbtn">印を探し直す</button></div>
       <h3>自動測定の設定</h3>
       <div class="row"><label for="amode">測るもの</label><select id="amode" style="flex:1;width:auto"><option value="longest">左右それぞれ最も長い根</option><option value="total">写っている根の総延長</option></select></div>
       <div class="row"><label for="thr" style="width:5.5em">しきい値</label><input type="range" id="thr" min="1" max="254" value="40"><span id="thrv" style="min-width:4.5em;text-align:right;white-space:nowrap">自動</span></div>
@@ -168,10 +168,15 @@ function show(name){
   $('autoLen').innerHTML='<small>測定中…</small>';$('autoInfo').textContent='';showScale();renderRows();updCur();fit();
   return new Promise(res=>setTimeout(()=>{autoMeasure();res()},30));
 }
+/* 青テープの写真は、10 cm が 850 px になる大きさにそろえて扱う（根毛の消し方などを画像の大きさによらず同じにする） */
+function normBlue(){if(!croppedShot()||S.img._norm)return;const g=850/S.mark.L;if(Math.abs(g-1)<=.03)return;
+  const c=document.createElement('canvas');c.width=Math.round(S.W*g);c.height=Math.round(S.H*g);const x=c.getContext('2d');
+  x.imageSmoothingQuality='high';x.drawImage(S.img,0,0,c.width,c.height);c._norm=true;
+  S.imgs.set(S.name,c);S.img=c;S.W=c.width;S.H=c.height;S.gray=null;S.rgba=null;S.scales.delete(S.name);markCalib(true);fit()}
 /* 自動測定：10 cm の印でスケール → 水槽の内側を検出 → 左右の最長の根 → 結果一覧へ */
 function autoMeasure(){
   try{
-    if(!S.scales.has(S.name))markCalib(true);
+    if(!S.scales.has(S.name)){markCalib(true);normBlue()}
     if(!S.rois.has(S.name)){const r=detectTank();S.roi=r;S.rois.set(S.name,{roi:r,src:r?'自動検出':'画像全体（水槽が見つからない）'})}
     analyze();
   }catch(err){say('測定に失敗しました: '+err.message)}
@@ -327,7 +332,7 @@ addEventListener('keyup',e=>{if(e.key===' ')S.space=false});
 /* ---------- スケール ---------- */
 /* スケールは画像ごと。撮影距離が変わるため、別の画像へは引き継がない */
 function setScale(v,src,refPx,refMm){S.pxmm=v>0?v:0;
-  if(S.name){if(S.pxmm)S.scales.set(S.name,{pxmm:S.pxmm,src,refPx,refMm,mark:src==='テープの印を自動検出'?S.mark:null});else S.scales.delete(S.name)}
+  if(S.name){if(S.pxmm)S.scales.set(S.name,{pxmm:S.pxmm,src,refPx,refMm,mark:/自動検出$/.test(src||'')?S.mark:null});else S.scales.delete(S.name)}
   for(const r of S.rows)if(r.img===S.name){r.pxmm=S.pxmm;r.src=src||''}
   showScale();save();renderRows();updCur();showAuto()}
 function showScale(){const c=S.scales.get(S.name);$('pxmm').value=S.pxmm?+S.pxmm.toFixed(3):'';
@@ -340,9 +345,28 @@ $('calmm').addEventListener('keydown',e=>{if(e.key==='Enter')$('calset').click()
 /* 緑のテープの黒い「]」形の印を探す。細く途切れた線を縦につなぎ、上下の横線の中心の間隔を測る */
 /* まず「はっきり黒い線」として探し、短すぎる（線が薄い灰色に写った）ときは「テープの地より暗い線」として探した結果を使う */
 function findMark(){
+  const bl=findBlue();if(bl)return bl;   /* 青いテープがあれば、その上端〜下端を 10 cm とする */
   const a=findMark1(false),b=findMark1(true);
-  if(a&&b)return Math.abs(a.L-b.L)<=.1*b.L?a:(a.L>b.L?a:b);
-  return a||b}
+  const m=a&&b?(Math.abs(a.L-b.L)<=.1*b.L?a:(a.L>b.L?a:b)):(a||b);if(m)m.kind='緑テープの黒線';return m}
+/* 水槽の横に縦に貼った青いテープを探す。わずかな傾きに負けないよう、テープ中央付近の列ごとに上端〜下端を測って中央値をとる */
+function findBlue(){
+  const{W,H}=S,d=rgbaOf(),N=W*H,B=new Uint8Array(N);
+  for(let i=0,j=0;j<N;i+=4,j++){const r=d[i]/255,g=d[i+1]/255,b=d[i+2]/255,mx=Math.max(r,g,b),mn=Math.min(r,g,b),c=mx-mn;
+    if(mx<=.25||c<=.45*mx||mx!==b)continue;const h=(4+(r-g)/c)/6;if(h>.55&&h<.72)B[j]=255}
+  const cl=filt(filt(B,W,H,2,false),W,H,2,true),lab=new Int32Array(N),q=new Int32Array(N);let best=null,id=0;
+  for(let i=0;i<N;i++){if(!cl[i]||lab[i])continue;id++;let qh=0,qt=0,y0=1e9,y1=-1,x0=1e9,x1=-1;q[qt++]=i;lab[i]=id;
+    while(qh<qt){const p=q[qh++],x=p%W,y=p/W|0;if(y<y0)y0=y;if(y>y1)y1=y;if(x<x0)x0=x;if(x>x1)x1=x;
+      for(const o of[-W,-1,1,W]){const n=p+o;if(n>=0&&n<N&&cl[n]&&!lab[n]&&Math.abs((n%W)-x)<=1){lab[n]=id;q[qt++]=n}}}
+    const h=y1-y0+1,w=x1-x0+1;if(qt<.002*N||h<2.5*w||h<.1*H)continue;
+    if(!best||qt>best.n)best={id,n:qt,y0,y1,x0,x1}}
+  if(!best)return null;
+  const w=best.x1-best.x0+1,spans=[];
+  for(let j=Math.floor(.2*w);j<Math.max(Math.floor(.2*w)+1,Math.floor(.8*w));j++){const x=best.x0+j;let a=-1,b=-1;
+    for(let y=best.y0;y<=best.y1;y++)if(lab[y*W+x]===best.id){if(a<0)a=y;b=y}if(a>=0)spans.push([a,b+1])}
+  if(!spans.length)return null;const med=v=>{v.sort((x,y)=>x-y);const n=v.length;return n%2?v[n>>1]:(v[n/2-1]+v[n/2])/2};
+  const L=med(spans.map(([a,b])=>b-a));if(L<50)return null;const top=med(spans.map(([a])=>a)),xc=best.x0+w/2;
+  return{top:[xc,top],bottom:[xc,top+L],L,kind:'青テープ',box:[best.x0,best.y0,best.x1+1,best.y1+1]}}
+const croppedShot=()=>!!(S.mark&&S.mark.kind==='青テープ'&&S.mark.box&&S.mark.box[2]<.3*S.W);
 function findMark1(relative){
   const{W,H}=S,d=rgbaOf(),N=W*H,G=new Uint8Array(N),D=new Uint8Array(N);
   let dthr=77;
@@ -376,7 +400,7 @@ function findMark1(relative){
 function markCalib(quiet){if(!S.img)return;const mmv=+$('markmm').value;if(!(mmv>0))return;
   let mk=null;try{mk=findMark()}catch(e){}
   if(!mk){S.mark=null;showScale();draw();return}
-  S.mark=mk;setScale(mk.L/mmv,'テープの印を自動検出',mk.L,mmv);draw()}
+  S.mark=mk;setScale(mk.L/mmv,mk.kind==='青テープ'?'青テープ（上端〜下端）を自動検出':'テープの印を自動検出',mk.L,mmv);draw()}
 $('markbtn').onclick=()=>{S.scales.delete(S.name);S.pxmm=0;markCalib(false);run()};
 try{$('markmm').value=store.get('markmm',100)}catch{}
 $('markmm').onchange=e=>{store.set('markmm',+e.target.value);if(S.mark){markCalib(false);run()}};
@@ -384,7 +408,30 @@ $('autoroi').onclick=()=>{if(!S.img)return;S.rois.delete(S.name);const r=detectT
 
 /* 水槽の内側（測定範囲）を自動で探す。枠はガラスと縁のすぐ内側に合わせる。
    上：白いバーの下にある水面・縁の明るい横線のすぐ下／左右：細く明るい縦線（ガラス）のすぐ内側／下：水槽の内側だけで見て急に明るくなる行（底）のすぐ上 */
-function detectTank(){
+function detectTank(){return croppedShot()?detectTankCropped(S.mark.box):detectTankFull()}
+/* 水槽だけにトリミングし、左に青いテープを貼った写真用。左：テープの右端のすぐ右／上：画像上端の明るい帯（縁）のすぐ下／
+   右：右のガラスの縦線のすぐ内側／下：水槽の底（急に明るくなる行）のすぐ上 */
+function detectTankCropped(tb){
+  const{W,H}=S,d=rgbaOf(),lum=i=>(.299*d[4*i]+.587*d[4*i+1]+.114*d[4*i+2])/255;
+  const med=a=>{const t=Array.from(a).sort((x,y)=>x-y);return t[t.length>>1]};
+  const smooth=(a,k)=>{const o=new Float64Array(a.length);for(let y=0;y<a.length;y++){let t=0,c=0;for(let j=-k;j<=k;j++){const q=y+j;if(q>=0&&q<a.length){t+=a[q];c++}}o[y]=t/c}return o};
+  const inset=Math.max(3,Math.round(.006*W)),left=Math.round(tb[2])+inset;
+  const rm0=new Float64Array(H);for(let y=0;y<H;y++){let t=0,c=0;for(let x=left;x<W;x+=2){t+=lum(y*W+x);c++}rm0[y]=t/c}
+  const rm=smooth(rm0,1);let y=0;while(y<Math.floor(.1*H)&&rm[y]>.6)y++;
+  const top=y>0?y+3:Math.floor(.005*H);
+  const b0=top+Math.floor(.4*H),bh=Math.max(1,Math.min(Math.floor(.3*H),H-b0)),band=new Uint8Array(W*bh);
+  for(let yy=0;yy<bh;yy++)for(let x=0;x<W;x++)band[yy*W+x]=lum((b0+yy)*W+x)*255;
+  const e=new Uint8Array(band.length),o=new Uint8Array(band.length);pass(band,e,W,bh,1,W,20,true);pass(e,o,W,bh,1,W,20,false);
+  const ct=new Float64Array(W);for(let yy=0;yy<bh;yy++)for(let x=0;x<W;x++){const i=yy*W+x;ct[x]+=(band[i]-o[i])/255}
+  for(let x=0;x<W;x++)ct[x]/=bh;
+  const th=Math.max(.1,5*med(ct));let rw=-1;for(let x=Math.ceil(.75*W);x<W;x++)if(ct[x]>th){rw=x;break}
+  const right=rw>=0?rw-inset:W-inset;
+  const in0=new Float64Array(H);for(let yy=0;yy<H;yy++){let t=0,c=0;for(let x=left;x<right;x+=2){t+=lum(yy*W+x);c++}in0[yy]=t/c}
+  const inner=smooth(in0,2),start=top+Math.floor(.3*H),base=med(inner.subarray(top,start)),lim=Math.max(.6,base+.2);
+  let k=start;while(k<H&&inner[k]<=lim)k++;const bottom=k-Math.max(3,Math.round(.004*H));
+  if(right-left<.3*W||bottom-top<.3*H)return null;
+  return[left,top,right-left,bottom-top]}
+function detectTankFull(){
   const{W,H}=S,d=rgbaOf(),lum=i=>.299*d[4*i]+.587*d[4*i+1]+.114*d[4*i+2];
   const med=a=>{const t=Array.from(a).sort((x,y)=>x-y);return t[t.length>>1]};
   const smooth=(a,k)=>{const o=new Float64Array(a.length);for(let y=0;y<a.length;y++){let t=0,c=0;for(let j=-k;j<=k;j++){const q=y+j;if(q>=0&&q<a.length){t+=a[q];c++}}o[y]=t/c}return o};
@@ -480,6 +527,12 @@ function analyze(){
   /* 根よりずっと太い明るい塊（種を支えるスポンジなど）を取り除く */
   {const r=Math.max(3,Math.round(.004*S.W)),bin=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bin[i]=raw[i]>140?255:0;
    const blob=filt(filt(filt(bin,W,H,r,true),W,H,r,false),W,H,3,false);for(let i=0;i<b.length;i++)if(blob[i])b[i]=0}
+  /* 青テープの写真（根毛の多い根）では、主根より細い根毛を消してから中心線をとる（ジグザグや根毛の先への寄り道を防ぐ） */
+  if(croppedShot()){const r=2,offs=[];
+    for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++)if(dx*dx+dy*dy<=r*r)offs.push([dx,dy]);
+    const mo=(src,isMin)=>{const o=new Uint8Array(src.length);for(let y=0;y<H;y++)for(let x=0;x<W;x++){let v=isMin?1:0;
+      for(const[dx,dy]of offs){const xx=x+dx,yy=y+dy,s=xx<0||yy<0||xx>=W||yy>=H?0:src[yy*W+xx];if(isMin?!s:s){v=isMin?0:1;break}}o[y*W+x]=v}return o};
+    const op=mo(mo(b,true),false);b.set(op)}
   /* 水面や縁の、横にまっすぐ伸びた明るい線を取り除く。線を横切っていた根は上下をつなぎ直す */
   {const L=Math.max(25,Math.round(.06*S.W)),r=L>>1,bb=new Uint8Array(b.length);for(let i=0;i<b.length;i++)bb[i]=b[i]*255;
    const t1=new Uint8Array(b.length),hz=new Uint8Array(b.length);pass(bb,t1,W,H,1,W,r,true);pass(t1,hz,W,H,1,W,r,false);

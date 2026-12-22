@@ -170,7 +170,69 @@ def longest_paths(chains: list[np.ndarray], step: int) -> list[dict]:
     return out
 
 
-def find_scale_mark(rgb: np.ndarray, mark_mm: float) -> dict | None:
+BLUE_PX = 850  # 青テープの写真を処理するときの 10 cm の長さ(px)。約 8.5 px/mm
+
+
+def find_blue_tape(rgb: np.ndarray, mark_mm: float) -> dict | None:
+    """水槽の横に縦に貼った青いテープを探し、その上端から下端までを mark_mm とする。
+
+    テープはわずかに傾くことがあるので、テープの中央付近の列ごとに上端〜下端の長さを測り、中央値をとる。
+    """
+    from scipy import ndimage as ndi
+
+    if rgb.ndim != 3:
+        return None
+    hsv = color.rgb2hsv(rgb[..., :3])
+    hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    blue = (hue > 0.55) & (hue < 0.72) & (sat > 0.45) & (val > 0.25)
+    blue = ndi.binary_closing(blue, structure=np.ones((5, 5), bool))
+    lab, n = ndi.label(blue)
+    if n == 0:
+        return None
+    H, W = blue.shape
+    best = None
+    for r in measure.regionprops(lab):
+        r0, c0, r1, c1 = r.bbox
+        h, w = r1 - r0, c1 - c0
+        if r.area < 0.002 * H * W or h < 2.5 * w or h < 0.1 * H:   # 縦長の帯だけ
+            continue
+        if best is None or r.area > best.area:
+            best = r
+    if best is None:
+        return None
+    r0, c0, r1, c1 = best.bbox
+    m = lab[r0:r1, c0:c1] == best.label
+    w = c1 - c0
+    cols = range(int(0.2 * w), max(int(0.2 * w) + 1, int(0.8 * w)))
+    spans = []
+    for j in cols:
+        ys = np.where(m[:, j])[0]
+        if len(ys):
+            spans.append((ys[0], ys[-1] + 1))
+    if not spans:
+        return None
+    L = float(np.median([b - a for a, b in spans]))
+    if L < 50:
+        return None
+    top = float(np.median([a for a, _ in spans])) + r0
+    xc = c0 + w / 2
+    return {"px_per_mm": L / mark_mm, "length_px": L, "top": (top, xc), "bottom": (top + L, xc),
+            "kind": "青テープ", "box": (c0, r0, c1, r1)}
+
+
+def find_scale_mark(rgb: np.ndarray, mark_mm: float, kind: str = "auto") -> dict | None:
+    """10 cm の基準を探す。kind: auto（青テープがあれば青テープ、なければ緑テープの黒線）/ blue / green。"""
+    if kind in ("auto", "blue"):
+        m = find_blue_tape(rgb, mark_mm)
+        if m or kind == "blue":
+            return m
+    m = find_green_mark(rgb, mark_mm)
+    if m:
+        m["kind"] = "緑テープの黒線"
+    return m
+
+
+def find_green_mark(rgb: np.ndarray, mark_mm: float) -> dict | None:
     """10 cm の印を探す。まず「はっきり黒い線」として探し、それで短すぎる（線が薄い灰色に写った）
     ときは「テープの地より暗い線」として探した結果を使う。"""
     a = _find_mark(rgb, mark_mm, relative=False)
@@ -232,6 +294,39 @@ def _find_mark(rgb: np.ndarray, mark_mm: float, relative: bool) -> dict | None:
     if L < 50:
         return None
     return {"px_per_mm": L / mark_mm, "length_px": L, "top": (y1, x1), "bottom": (y2, x2)}
+
+
+def detect_tank_cropped(gray: np.ndarray, tape_box) -> tuple[int, int, int, int] | None:
+    """水槽だけにトリミングし、左に青いテープを貼った写真用。
+
+    左: テープの右端のすぐ右 / 上: 画像上端の明るい帯（水槽の縁）のすぐ下
+    右: 右のガラスの縦線のすぐ内側 / 下: 水槽の底（急に明るくなる行）のすぐ上
+    """
+    from scipy import ndimage as ndi
+
+    H, W = gray.shape
+    inset = max(3, int(0.006 * W))
+    left = int(tape_box[2]) + inset
+    rm = ndi.uniform_filter1d(gray[:, left:].mean(1), 3)
+    y = 0
+    while y < int(0.1 * H) and rm[y] > 0.6:
+        y += 1
+    top = y + 3 if y > 0 else int(0.005 * H)
+    # 右: 根の少ない中ほどの高さで、縦に長い明るい線（ガラス）が強く出る列
+    band = gray[top + int(0.4 * H): top + int(0.7 * H)]
+    ct = (band - ndi.grey_opening(band, size=(1, 41))).mean(0)
+    thr = max(0.1, 5 * float(np.median(ct)))
+    strong = np.where(ct > thr)[0]
+    rw = strong[strong > 0.75 * W]
+    right = int(rw.min()) - inset if len(rw) else W - inset
+    inner = ndi.uniform_filter1d(gray[:, left:right].mean(1), 5)
+    start = top + int(0.3 * H)
+    base = float(np.median(inner[top:start]))
+    up = np.where(inner[start:] > max(0.6, base + 0.2))[0]
+    bottom = (start + int(up[0]) if len(up) else H) - max(3, int(0.004 * H))
+    if right - left < 0.3 * W or bottom - top < 0.3 * H:
+        return None
+    return left, top, right - left, bottom - top
 
 
 def detect_tank(gray: np.ndarray) -> tuple[int, int, int, int] | None:
@@ -315,6 +410,19 @@ def analyze(path: Path, args) -> dict:
         f = ww / rgb.shape[1]
         im = Image.fromarray(np.ascontiguousarray(rgb[..., :3] if rgb.ndim == 3 else rgb))
         rgb = np.asarray(im.resize((ww, round(rgb.shape[0] * f)), Image.BILINEAR, reducing_gap=2.0))
+    mark = find_scale_mark(rgb, args.mark_mm, getattr(args, "mark_kind", "auto")) if args.mark_mm else None
+    cropped = bool(mark and mark.get("kind") == "青テープ" and mark["box"][2] < 0.3 * rgb.shape[1])
+    if cropped:  # 青テープの写真は、10 cm が BLUE_PX になる大きさにそろえて処理する（根毛の消し方などを画像の大きさによらず同じにする）
+        g = BLUE_PX / mark["length_px"]
+        if abs(g - 1) > 0.03:
+            from PIL import Image
+            im = Image.fromarray(np.ascontiguousarray(rgb[..., :3]))
+            rgb = np.asarray(im.resize((round(rgb.shape[1] * g), round(rgb.shape[0] * g)), Image.BILINEAR,
+                                       reducing_gap=2.0 if g < 1 else None))
+            f *= g
+            mark = dict(mark, length_px=mark["length_px"] * g, px_per_mm=mark["px_per_mm"] * g,
+                        top=tuple(v * g for v in mark["top"]), bottom=tuple(v * g for v in mark["bottom"]),
+                        box=tuple(v * g for v in mark["box"]))
     gray = to_gray(rgb)
     H, W = gray.shape
     work = 1.0 - gray if args.invert else gray
@@ -323,7 +431,10 @@ def analyze(path: Path, args) -> dict:
 
     roi, roi_from = args.roi, ("指定" if args.roi else "画像全体")
     if roi == "auto":
-        roi, roi_from = detect_tank(gray), "自動"
+        if cropped:
+            roi, roi_from = detect_tank_cropped(gray, mark["box"]), "自動"
+        else:
+            roi, roi_from = detect_tank(gray), "自動"
         if roi is None:
             roi_from = "画像全体（水槽が見つからない）"
             print(f"{path.name}: 水槽の位置が分からないため、画像全体を測ります", file=sys.stderr)
@@ -346,6 +457,12 @@ def analyze(path: Path, args) -> dict:
         r = max(3, int(args.blob * W))
         blob = morphology.opening(raw > 0.55, morphology.disk(r))
         m &= ~morphology.dilation(blob, morphology.disk(3)).astype(bool)
+    hr = getattr(args, "hair", -1)
+    if hr < 0:  # 自動: 青テープの撮り方（根毛の多い根）のときだけ、画像の大きさに合わせて消す
+        hr = 2 if cropped else 0
+    if hr > 0:  # 根毛（主根より細い毛）を消してから中心線をとる（ジグザグや根毛の先からの折り返しを防ぐ）
+        from scipy import ndimage as ndi
+        m = ndi.binary_opening(m, structure=morphology.disk(hr).astype(bool))
     hl = getattr(args, "hline", 0.06)
     if hl > 0:  # 水面や水槽の縁の、横にまっすぐ伸びた明るい線を取り除く（根は上から下へ垂れる）
         from scipy import ndimage as ndi
@@ -371,7 +488,6 @@ def analyze(path: Path, args) -> dict:
     sk = np.zeros_like(gray, bool)
     sk[y:y + h, x:x + w] = sk_sub
     split = args.split * f if args.split is not None else x + w / 2
-    mark = find_scale_mark(rgb, args.mark_mm) if args.mark_mm else None
     return {"gray": gray, "sk": sk, "chains": chains, "thr": thr, "split": split, "roi": (x, y, w, h), "roi_from": roi_from, "mark": mark, "f": f}
 
 
@@ -500,6 +616,20 @@ def _scaled(c: dict, k: float) -> dict:
             "depth": float(path[:, 0].max() - path[0, 0])}
 
 
+def root_list(name, cands, picked, split, mm) -> list[dict]:
+    """検出した根（条件を満たす候補）を左右ごとに長い順に並べた一覧。将来の一覧出力用に全部残す。"""
+    out = []
+    for side in ("左", "右"):
+        cs = [c for c in cands if (c["base"][1] < split) == (side == "左")]
+        cs.sort(key=lambda c: -c["length"])
+        for i, c in enumerate(cs, 1):
+            out.append({"file": name, "side": side, "rank": i, "length_px": round(c["length"], 1),
+                        "length_mm": mm(c["length"]), "adopted": "○" if any(c is p for p in picked) else "",
+                        "base_x": int(c["base"][1]), "base_y": int(c["base"][0]),
+                        "tip_x": int(c["tip"][1]), "tip_y": int(c["tip"][0])})
+    return out
+
+
 def measure_image(path: Path, args) -> dict:
     """1 枚の画像を測る。rows は CSV の行（longest なら左・右の 2 行）。座標と px は元の画像のもの。"""
     res = analyze(path, args)
@@ -510,13 +640,14 @@ def measure_image(path: Path, args) -> dict:
         m0 = res["mark"]
         L = m0["length_px"] * k
         mark = {"length_px": L, "px_per_mm": L / args.mark_mm,
-                "top": tuple(v * k for v in m0["top"]), "bottom": tuple(v * k for v in m0["bottom"])}
+                "top": tuple(v * k for v in m0["top"]), "bottom": tuple(v * k for v in m0["bottom"]),
+                "kind": m0.get("kind", "")}
     roi = tuple(int(round(v * k)) for v in res["roi"])
     split = res["split"] * k
     mark_px = ""
     if args.mark_mm:  # 画像ごとに印を測る。見つからなければ mm は空欄（別の値で代用しない）
         if mark:
-            scale, source, mark_px = mark["px_per_mm"], "印", round(mark["length_px"], 1)
+            scale, source, mark_px = mark["px_per_mm"], mark.get("kind") or "印", round(mark["length_px"], 1)
         else:
             scale, source = None, "印が見つからない"
     else:
@@ -548,7 +679,8 @@ def measure_image(path: Path, args) -> dict:
                            base_x=int(best["base"][1]), base_y=int(best["base"][0]),
                            tip_x=int(best["tip"][1]), tip_y=int(best["tip"][0]))
             rows.append(row)
-    return {"rows": rows, "picked": picked, "cands": cands, "lines": lines, "res": res, "scale": scale,
+    roots = root_list(path.name, cands, picked, split, mm)
+    return {"rows": rows, "roots": roots, "picked": picked, "cands": cands, "lines": lines, "res": res, "scale": scale,
             "roi": roi, "roi_from": res["roi_from"], "split": split, "mark": mark, "sel": sel,
             "shape": (round(res["gray"].shape[0] * k), round(res["gray"].shape[1] * k))}
 
@@ -574,6 +706,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--threshold", default="otsu", help="二値化しきい値 0-255、または otsu（既定）")
     ap.add_argument("--background", type=int, default=15,
                     help="背景ムラ除去の半径(px)。根の太さの倍程度。映り込み対策。0で無効")
+    ap.add_argument("--mark-kind", choices=["auto", "blue", "green"], default="auto",
+                    help="10 cm の基準: auto=青テープがあれば青テープ（上端〜下端）、なければ緑テープの黒線")
+    ap.add_argument("--hair", type=int, default=-1,
+                    help="根毛を消す強さ(px)。この半径より細いものを消してから中心線をとる。0で無効、"
+                         "-1=自動（青テープの写真では 2、それ以外は無効）")
     ap.add_argument("--hline", type=float, default=0.06,
                     help="水面・縁の横線とみなす長さ（処理画像の幅に対する割合）。これより長い水平な明るい線を除去。0で無効")
     ap.add_argument("--min-depth", type=float, default=0.25,
@@ -592,6 +729,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--keep-edge", action="store_true", help="測定範囲(--roi)の左右の端に触れる物も残す")
     ap.add_argument("--step", type=int, default=5, help="長さを測るときに線を結ぶ間隔(px)。既定5")
     ap.add_argument("--out", default="root_lengths.csv", help="結果 CSV")
+    ap.add_argument("--all-out", help="検出したすべての根の長さ一覧 CSV（左右ごとに長い順）")
     ap.add_argument("--overlay-dir", help="確認用画像の保存先（緑＝採用した根、赤＝その他）")
     return ap
 
@@ -613,10 +751,11 @@ def main(argv=None) -> int:
         print("画像がありません", file=sys.stderr)
         return 1
 
-    rows = []
+    rows, roots = [], []
     for f in files:
         r = measure_image(f, args)
         rows += r["rows"]
+        roots += r.get("roots", [])
         if args.mark_mm and not r["mark"]:
             print(f"{f.name}: スケールの印が見つかりません。mm は空欄になります", file=sys.stderr)
         for row in r["rows"]:
@@ -635,6 +774,12 @@ def main(argv=None) -> int:
         w.writeheader()
         w.writerows(rows)
     print(f"→ {out}")
+    if args.all_out and roots:
+        with Path(args.all_out).open("w", newline="", encoding="utf-8-sig") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(roots[0]))
+            w.writeheader()
+            w.writerows(roots)
+        print(f"→ {args.all_out}（検出したすべての根）")
     return 0
 
 

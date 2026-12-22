@@ -37,7 +37,7 @@ CAND_COLOR = "#ff8a3d"
 
 # 計測条件: (キー, 見出し, 既定値, 単位・説明)
 NUM_FIELDS = [
-    ("mark_mm", "目印の長さ", 100.0, "mm (緑テープの黒線)", False),
+    ("mark_mm", "目印の長さ", 100.0, "mm (青テープの上端〜下端)", False),
     ("min_mm", "最短の根", 3.0, "mm より短いものは無視", False),
     ("top_pct", "根元の位置", 20.0, "% (範囲の上から)", False),
     ("background", "背景ムラ除去", 15.0, "px (0 で無効)", True),
@@ -610,14 +610,15 @@ class App:
             else:
                 var.set(f"{k}: {row['length_px']:.0f} px")
         if d["mark"]:
-            self.res_scale.set(f"10 cm の印: {d['mark']['length_px']:.1f} px  →  {d['scale']:.3f} px/mm")
+            kind = d["mark"].get("kind") or "印"
+            self.res_scale.set(f"10 cm ({kind}): {d['mark']['length_px']:.1f} px  →  {d['scale']:.3f} px/mm")
         else:
-            self.res_scale.set("10 cm の印: 見つかりません")
+            self.res_scale.set("10 cm の基準: 見つかりません")
         x, y, w, h = d["roi"]
         self.res_roi.set(f"測定範囲: {'手動で指定' if it['roi'] else d['roi_from']}  ({x}, {y}, {w}×{h})")
         notes = []
         if not d["mark"]:
-            notes.append("緑テープの黒線が見つからないため mm は出せません (px のみ)。")
+            notes.append("10 cm の基準（青テープ、なければ緑テープの黒線）が見つからないため mm は出せません (px のみ)。")
         if d["roi_from"].startswith("画像全体") and not it["roi"]:
             notes.append("水槽が見つからないので画像全体を測りました。画像上を左ドラッグで範囲を指定してください。")
         if it["force"] or it["excl"]:
@@ -1194,6 +1195,18 @@ class App:
                     w.writerow(self.HEADER)
                     w.writerows(opts["table"])
                 written.append(str(csv_path))
+                roots = []  # 検出したすべての根（左右ごとに長い順）。将来の一覧用
+                for p, d, _ in items:
+                    sc = d["scale"]
+                    roots += rl.root_list(p.name, d["cands"], d["picked"], d["split"],
+                                          lambda px, sc=sc: round(px / sc, 2) if sc else "")
+                if roots:
+                    all_path = csv_path.with_name(csv_path.stem + "_すべての根.csv")
+                    with all_path.open("w", newline="", encoding="utf-8-sig") as fh:
+                        w = csv.DictWriter(fh, fieldnames=list(roots[0]))
+                        w.writeheader()
+                        w.writerows(roots)
+                    written.append(str(all_path))
                 js = csv_path.with_name(csv_path.stem + "_設定.json")
                 js.write_text(json.dumps(dict(opts["settings"], images=[str(p) for p, _, _ in items]),
                                          ensure_ascii=False, indent=2), encoding="utf-8")

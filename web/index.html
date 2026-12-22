@@ -68,6 +68,7 @@ tfoot td{font-weight:700;border-bottom:0}
   <div class="work">
     <div class="tools" role="toolbar" aria-label="操作モード">
       <label for="target" style="color:#dfe6e0">測るもの</label><select id="target" style="width:auto;font-size:14px;padding:4px 6px"><option value="root">根（水中）</option><option value="leaf">葉（地上部）</option></select>
+      <button data-mode="snap" aria-pressed="false" title="根（葉）に沿って大まかになぞると、近くの中心線に吸い付けて長さを測ります">✎ なぞって補正</button>
       <button data-mode="crop" aria-pressed="false" title="撮ったままの写真から、水槽（または株）の周りだけを切り抜いて測ります">✂ 切り抜き</button>
       <span id="cropBar" hidden style="display:inline-flex;gap:6px;align-items:center"><button class="go" id="cropAll">全画像をこの範囲で</button><button id="cropOne">この画像だけ</button><button id="cropCancel">やめる</button></span>
       <button id="fit" title="F">全体表示</button>
@@ -281,7 +282,8 @@ function draw(){
   if(A&&ov){for(const ch of A.chains)line(ch,'#ff5a3c',1.4);
     const ex=(S.choice.get(S.name)||{excl:new Set()}).excl;
     for(const c of A.lines||[]){if(A.picked.some(p=>p.line===c))continue;if(ex.has(c.key))line(c.pts,'#ff3030',2.5,[5,4]);else line(c.pts,'#ff9a3c',2)}
-    for(const p of A.picked)if(p.pts){line(p.pts,'#000a',6);line(p.pts,'#7dff86',3)}}
+    const fixed=new Set(S.rows.filter(r=>r.img===S.name&&r.kind==='補正').map(r=>r.side));
+    for(const p of A.picked)if(p.pts&&!fixed.has(p.side)){line(p.pts,'#000a',6);line(p.pts,'#7dff86',3)}}
   if(A&&A.mode!=='total'){const[bx,by,bw,bh]=A.box;for(const s in S.mem){const[mx,my]=toScr(bx+S.mem[s][0]*bw,by+S.mem[s][1]*bh),R=.08*bw*S.v.s;
     ctx.strokeStyle='#ffffffcc';ctx.setLineDash([4,4]);ctx.lineWidth=1.5;ctx.beginPath();ctx.arc(mx,my,R,0,7);ctx.stroke();ctx.setLineDash([]);
     ctx.fillStyle='#fff';ctx.font='12px sans-serif';ctx.fillText(s+'の根元',mx-20,my-R-4)}}
@@ -292,6 +294,7 @@ function draw(){
     line(r.pts,'#000a',sel?6:4.5);line(r.pts,sel?'#fff':'#5fd068',sel?3:2);
     const[a,b]=toScr(...r.pts[r.pts.length-1]);const t=r.name;const w=ctx.measureText(t).width+8;
     ctx.fillStyle='#000b';ctx.fillRect(a+6,b-9,w,18);ctx.fillStyle=sel?'#fff':'#9be7a1';ctx.fillText(t,a+10,b+4)}
+  if(S.stroke&&S.stroke.length>1){line(S.stroke,'#000a',6);line(S.stroke,'#ffe14a',2.5,[6,4])}
   if(S.cur.length){const p=S.mouse&&S.mode==='trace'?[...S.cur,S.mouse]:S.cur;line(p,'#000a',4.5);line(p,'#b7ff6a',2);dots(S.cur,'#b7ff6a')}
   if(S.mark){const[t,b]=[S.mark.top,S.mark.bottom],x=t[0],L=[[x-60,t[1]],[x+20,t[1]]],B=[[x-60,b[1]],[x+20,b[1]]],V=[[x-35,t[1]],[x-35,b[1]]];
     for(const q of[L,B,V]){line(q,'#000a',5);line(q,'#4ee6ff',2.5)}}
@@ -306,12 +309,16 @@ function setMode(m){const was=S.mode;
   if(was==='crop'&&m!=='crop'){S.mode=m;leaveCrop()}
   S.mode=m;document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===m));
   if(m!=='trace')S.cur=[];if(m!=='calib'){S.calib=[];$('calibBox').hidden=true}
-  stage.style.cursor=m==='pan'?'grab':'crosshair';updCur();draw()}
+  stage.style.cursor=m==='pan'?'grab':'crosshair';
+  if(m==='snap')$('toolTip').textContent='根（葉）の根元から先端まで、大まかにドラッグでなぞる → 近くの中心線に吸い付けて測ります（右ドラッグで移動）';
+  else if(m!=='crop')$('toolTip').textContent='ドラッグで移動・ホイールで拡大・線をクリックで採用／除外';
+  updCur();draw()}
 document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
 let drag=null;
 cv.addEventListener('contextmenu',e=>e.preventDefault());
 cv.addEventListener('pointerdown',e=>{
   if(!S.img)return;cv.setPointerCapture(e.pointerId);
+  if(S.mode==='snap'&&e.button===0&&!S.space){S.stroke=[toImg(e.offsetX,e.offsetY)];drag={snap:true};return}
   const pan=e.button===1||e.button===2||S.space||S.mode==='pan';
   const rect=S.mode==='crop'?S.cropSel:S.roi,edit=!pan&&(S.mode==='roi'||S.mode==='crop');
   drag={x:e.offsetX,y:e.offsetY,vx:S.v.x,vy:S.v.y,pan,moved:false,btn:e.button,crop:S.mode==='crop',roi:edit?toImg(e.offsetX,e.offsetY):null,
@@ -319,6 +326,7 @@ cv.addEventListener('pointerdown',e=>{
 });
 cv.addEventListener('pointermove',e=>{
   if(!S.img)return;S.mouse=toImg(e.offsetX,e.offsetY);
+  if(drag&&drag.snap){const q=S.mouse,l=S.stroke[S.stroke.length-1];if(Math.hypot(q[0]-l[0],q[1]-l[1])*S.v.s>=3)S.stroke.push(q);draw();return}
   if(drag){const dx=e.offsetX-drag.x,dy=e.offsetY-drag.y;if(Math.hypot(dx,dy)>4)drag.moved=true;
     if(drag.pan){S.v.x=drag.vx+dx;S.v.y=drag.vy+dy;S.autoFit=false}
     else if(drag.roi&&drag.moved){const[a,b]=drag.roi,[c,d]=S.mouse,m=drag.rmode,r0=drag.roi0;
@@ -337,6 +345,7 @@ cv.addEventListener('pointermove',e=>{
 });
 cv.addEventListener('pointerup',e=>{
   const d=drag;drag=null;if(!d||!S.img)return;
+  if(d.snap){finishSnap();return}
   if(d.pan){if(!d.moved&&d.btn===0&&S.mode==='pan')clickLine(e.offsetX,e.offsetY);return}
   if(d.crop)return;
   if(d.roi){if(d.moved&&S.roi){S.rois.set(S.name,{roi:S.roi,src:'手動で指定'});setMode('pan');run()}return}
@@ -361,6 +370,48 @@ function roiMode(sx,sy,R=S.roi){if(!R)return'new';const[a,b]=toScr(R[0],R[1]),[c
   return m||(sx>a&&sx<c&&sy>b&&sy<d?'move':'new')}
 const clampRoi=([x,y,w,h])=>{x=Math.max(0,Math.round(x));y=Math.max(0,Math.round(y));return[x,y,Math.min(S.W-x,Math.round(w)),Math.min(S.H-y,Math.round(h))]};
 
+/* なぞって補正：人が大まかになぞった線の近く（幅 ±R）だけで、抽出した根（葉）の中心を通る最短の道をさがし、その長さを測る。
+   根の画素の上は進みやすく（中心ほど進みやすい）、根でない所は進みにくくするので、なぞった線が多少ずれても根の中心に吸い付く。
+   途切れた所はなぞった線に沿って渡る */
+function finishSnap(){const st=S.stroke;S.stroke=null;const a=S.auto;
+  if(!st||st.length<2||plen(st)*S.v.s<15){draw();return}
+  const R=Math.max(12,(S.pxmm>0?4*S.pxmm:30));   /* なぞった線から 4 mm 以内を探す */
+  let pts=null;
+  if(a&&a.mask){const[bx,by,bw,bh]=a.box,M=a.mask;
+    let xa=1e9,ya=1e9,xb=-1e9,yb=-1e9;for(const[x,y]of st){xa=Math.min(xa,x);ya=Math.min(ya,y);xb=Math.max(xb,x);yb=Math.max(yb,y)}
+    xa=Math.max(0,Math.floor(xa-R)-bx);ya=Math.max(0,Math.floor(ya-R)-by);xb=Math.min(bw-1,Math.ceil(xb+R)-bx);yb=Math.min(bh-1,Math.ceil(yb+R)-by);
+    const w=xb-xa+1,h=yb-ya+1;
+    if(w>2&&h>2){const N=w*h,inC=new Uint8Array(N),dist=new Float32Array(N).fill(1e9);
+      /* なぞった線からの距離（R 以内を通ってよい範囲にする） */
+      for(let k=1;k<st.length;k++){const[x1,y1]=st[k-1],[x2,y2]=st[k],L=Math.hypot(x2-x1,y2-y1)||1,n=Math.ceil(L);
+        for(let t=0;t<=n;t++){const cx=x1+(x2-x1)*t/n-bx-xa,cy=y1+(y2-y1)*t/n-by-ya,r=Math.ceil(R);
+          for(let yy=Math.max(0,Math.floor(cy-r));yy<=Math.min(h-1,Math.ceil(cy+r));yy++)for(let xx=Math.max(0,Math.floor(cx-r));xx<=Math.min(w-1,Math.ceil(cx+r));xx++){
+            const d=Math.hypot(xx-cx,yy-cy);if(d<dist[yy*w+xx])dist[yy*w+xx]=d}}}
+      const m=new Uint8Array(N);for(let i=0;i<N;i++){if(dist[i]<=R){inC[i]=1;const x=i%w+xa,y=(i/w|0)+ya;m[i]=M[y*bw+x]?1:0}}
+      /* 根の中の「縁からの距離」（中心ほど大きい） */
+      const dt=new Float32Array(N);for(let i=0;i<N;i++)dt[i]=m[i]?1e9:0;
+      for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x;if(!m[i])continue;let v=dt[i];if(x)v=Math.min(v,dt[i-1]+1);if(y)v=Math.min(v,dt[i-w]+1);dt[i]=v}
+      for(let y=h-1;y>=0;y--)for(let x=w-1;x>=0;x--){const i=y*w+x;if(!m[i])continue;let v=dt[i];if(x<w-1)v=Math.min(v,dt[i+1]+1);if(y<h-1)v=Math.min(v,dt[i+w]+1);dt[i]=v}
+      const cost=i=>m[i]?1+8/(1+dt[i]):10;   /* 根の中心ほど安く、根の外はとても高く */
+      const near=([x,y])=>{const cx=x-bx-xa,cy=y-by-ya;let best=-1,bd=1e9;
+        for(let i=0;i<N;i++){if(!m[i])continue;const d=Math.hypot(i%w-cx,(i/w|0)-cy);if(d<bd&&d<=R){bd=d;best=i}}
+        if(best<0){const xx=Math.min(w-1,Math.max(0,Math.round(cx))),yy=Math.min(h-1,Math.max(0,Math.round(cy)));best=yy*w+xx}return best};
+      const s0=near(st[0]),s1=near(st[st.length-1]);
+      const D=new Float64Array(N).fill(Infinity),P=new Int32Array(N).fill(-1),hp=[[0,s0]];D[s0]=0;
+      const push=x=>{hp.push(x);let i=hp.length-1;while(i){const q=(i-1)>>1;if(hp[q][0]<=hp[i][0])break;[hp[q],hp[i]]=[hp[i],hp[q]];i=q}};
+      const pop=()=>{const top=hp[0],last=hp.pop();if(hp.length){hp[0]=last;let i=0;for(;;){const l=2*i+1,r=l+1;let mm=i;if(l<hp.length&&hp[l][0]<hp[mm][0])mm=l;if(r<hp.length&&hp[r][0]<hp[mm][0])mm=r;if(mm===i)break;[hp[mm],hp[i]]=[hp[i],hp[mm]];i=mm}}return top};
+      while(hp.length){const[du,u]=pop();if(u===s1)break;if(du>D[u])continue;const ux=u%w,uy=u/w|0;
+        for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){if(!dx&&!dy)continue;const vx=ux+dx,vy=uy+dy;if(vx<0||vy<0||vx>=w||vy>=h)continue;const v=vy*w+vx;if(!inC[v])continue;
+          const nd=du+(dx&&dy?1.4142:1)*(cost(u)+cost(v))/2;if(nd<D[v]){D[v]=nd;P[v]=u;push([nd,v])}}}
+      if(P[s1]>=0||s1===s0){const raw=[];for(let v=s1;v>=0;v=P[v]){raw.push([v%w+xa+bx+.5,(v/w|0)+ya+by+.5]);if(v===s0)break}raw.reverse();
+        /* 画素の階段を均すため、5 点ごとの平均でなめらかにしてから測る */
+        const sm=raw.map((_,i)=>{let sx=0,sy=0,c=0;for(let j=Math.max(0,i-3);j<=Math.min(raw.length-1,i+3);j++){sx+=raw[j][0];sy+=raw[j][1];c++}return[sx/c,sy/c]});
+        const step=Math.max(1,+$('step').value||5);pts=[];for(let i=0;i<sm.length;i+=step)pts.push(sm[i]);if(pts[pts.length-1]!==sm[sm.length-1])pts.push(sm[sm.length-1])}}}
+  if(!pts){pts=st;say('近くに根（葉）が見つからないので、なぞった線そのものの長さにしました')}
+  const[bx2,,bw2]=roiBox(),side=(pts[0][0]<(S.auto?S.auto.split:bx2+bw2/2))?'左':'右',nm=LEAF()?side+'の葉':side;
+  S.rows=S.rows.filter(r=>!(r.img===S.name&&r.kind==='自動'&&r.name===nm)&&!(r.img===S.name&&r.kind==='補正'&&r.side===side));
+  S.rows.push({id:S.nextId++,img:S.name,name:nm,kind:'補正',side,pxmm:S.pxmm,src:(S.scales.get(S.name)||{}).src||'',px:plen(pts),pts:pts.map(([x,y])=>[+x.toFixed(1),+y.toFixed(1)])});
+  save();renderRows();showAuto();draw();const L=plen(pts);say(`${nm}：${S.pxmm>0?fmt(L/S.pxmm)+' mm':fmt(L,0)+' px'}（なぞって補正）。一覧の「補正」の行です。消すと自動の値に戻ります`)}
 function updCur(){
   const p=S.mouse&&S.cur.length?[...S.cur,S.mouse]:S.cur,L=plen(p);
   $('curLen').innerHTML=S.pxmm>0?fmt(mm(L))+' <small>mm（'+fmt(L,1)+' px）</small>':fmt(L,1)+' <small>px（スケール未設定）</small>';
@@ -641,11 +692,12 @@ function analyze(){
   let lines=[],sel=null;
   if(mode!=='total'){
     const minpx=S.pxmm>0?(+$('minmm').value||0)*S.pxmm:60,band=(+$('band').value||0)>0?y0+H*(+$('band').value)/100:Infinity;
-    lines=longest(chains,lens,leaf).map(c=>{const pts=samp(c.path);return{len:c.len,base:c.base,depth:c.depth,pts,key:pts[0].map(Math.round)+'/'+pts[pts.length-1].map(Math.round)}})
+    const bandL=band-y0,baseOk=leaf?(x,y)=>y>=.75*H:(x,y)=>y<=bandL;
+    lines=longest(chains,lens,leaf,W/2,baseOk,Math.max(8,1.5*(S.pxmm||8))).map(c=>{const pts=samp(c.path);return{len:c.len,base:c.base,depth:c.depth,pts,key:pts[0].map(Math.round)+'/'+pts[pts.length-1].map(Math.round)}})
       .filter(c=>c.len>=Math.max(15,.3*minpx));
     sel={minpx,band};
   }
-  S.auto={mode,total,picked,thr,chains:chains.map(samp),split,box:[x0,y0,W,H],roi:!!S.roi,lines,sel};
+  S.auto={mode,total,picked,thr,chains:chains.map(samp),split,box:[x0,y0,W,H],roi:!!S.roi,lines,sel,mask};
   if(mode!=='total')choose(false);
   const oc=document.createElement('canvas');oc.width=W;oc.height=H;const og=oc.getContext('2d'),id=og.createImageData(W,H);
   for(let i=0;i<mask.length;i++)if(mask[i]){const j=i*4;id.data[j]=95;id.data[j+1]=208;id.data[j+2]=104;id.data[j+3]=80}
@@ -717,36 +769,68 @@ function bridgeGaps(chains,W,maxd){
     seg[0]=a;seg[seg.length-1]=b;out.push(seg)}
   return out}
 /* 塊ごとに「根元（最も上の点）から最も遠い先端まで」の経路＝最も長い根を求める。側根やヒゲは無視される */
-function longest(chains,lens,fromBottom){
+/* 2 本の根（葉）が X 字に交差した所を、まっすぐ続く線どうしの組に分ける。線 k の両端の節点 ID を返す（ふだんは画素の添字） */
+function resolveCrossings(chains,lens,W,r){
+  const ids=chains.map(c=>[c[0],c[c.length-1]]),deg=new Map();
+  for(const[a,b]of ids){deg.set(a,(deg.get(a)||0)+1);deg.set(b,(deg.get(b)||0)+1)}
+  const junc=new Set([...deg].filter(([,c])=>c>=3).map(([n])=>n)),par=new Map([...junc].map(n=>[n,n]));
+  const find=a=>{while(par.get(a)!==a){par.set(a,par.get(par.get(a)));a=par.get(a)}return a};
+  const internal=new Set();
+  ids.forEach(([a,b],k)=>{if(junc.has(a)&&junc.has(b)&&a!==b&&lens[k]<=r){par.set(find(a),find(b));internal.add(k)}});
+  const groups=new Map();for(const n of junc){const g=find(n);if(!groups.has(g))groups.set(g,[]);groups.get(g).push(n)}
+  for(const[g,ms]of groups){const set=new Set(ms),ext=[];
+    ids.forEach(([a,b],k)=>{if(internal.has(k))return;if(set.has(a))ext.push([k,0]);if(set.has(b))ext.push([k,1])});
+    if(ext.length!==4||new Set(ext.map(e=>e[0])).size!==4)continue;
+    if(Math.min(...ext.map(([k])=>lens[k]))<2.5*r)continue;   /* 短い枝（根毛・細い側根）の分かれ目は交差とみなさない */
+    let cx=0,cy=0;for(const n of ms){cx+=n%W;cy+=n/W|0}cx/=ms.length;cy/=ms.length;
+    const dirs=ext.map(([k,e])=>{const c=chains[k],q=e===0?c[Math.min(15,c.length-1)]:c[Math.max(0,c.length-16)],dx=q%W-cx,dy=(q/W|0)-cy,n=Math.hypot(dx,dy)||1;return[dx/n,dy/n]});
+    let best=null;for(const pr of[[[0,1],[2,3]],[[0,2],[1,3]],[[0,3],[1,2]]]){const st=pr.map(([i,j])=>-(dirs[i][0]*dirs[j][0]+dirs[i][1]*dirs[j][1]));
+      if(Math.min(...st)>=.77&&(!best||st[0]+st[1]>best[0]))best=[st[0]+st[1],pr]}
+    if(!best)continue;const c0=Math.round(cy)*W+Math.round(cx);
+    best[1].forEach(([i,j],t)=>{const vid='X'+g+'_'+t+'_'+c0;for(const x of[i,j]){const[k,e]=ext[x];ids[k][e]=vid}})}
+  return ids}
+/* 塊ごとに「根元（最も上の点。葉は最も下の点＝茎の付け根）から最も遠い先端まで」の経路＝最も長い根（葉）を求める。
+   左右の株が中央をまたいで触れ 1 つの塊になったときは、左右それぞれの根元から同時にたどり、近い方の株に割り当ててから株ごとに測る */
+function longest(chains,lens,fromBottom,split,baseOk,crossR){
+  const[x0,y0,bw]=roiBox(),ends=crossR>0?resolveCrossings(chains,lens,bw,crossR):chains.map(c=>[c[0],c[c.length-1]]);
+  const pos=n=>typeof n==='string'?+n.split('_')[2]:n,X=n=>pos(n)%bw,Y=n=>pos(n)/bw|0;
   const adj=new Map(),add=(a,b,L,k)=>{if(!adj.has(a))adj.set(a,[]);adj.get(a).push([b,L,k])};
-  chains.forEach((c,k)=>{const a=c[0],b=c[c.length-1];if(a!==b){add(a,b,lens[k],k);add(b,a,lens[k],k)}});
-  const sweep=s=>{const d=new Map([[s,0]]),prev=new Map(),hp=[[0,s]];
+  chains.forEach((c,k)=>{const[a,b]=ends[k];if(a!==b){add(a,b,lens[k],k);add(b,a,lens[k],k)}});
+  const sweep=srcs=>{const d=new Map(),prev=new Map(),own=new Map(),hp=[];
     const push=x=>{hp.push(x);let i=hp.length-1;while(i){const p=(i-1)>>1;if(hp[p][0]<=hp[i][0])break;[hp[p],hp[i]]=[hp[i],hp[p]];i=p}};
     const pop=()=>{const top=hp[0],last=hp.pop();if(hp.length){hp[0]=last;let i=0;for(;;){const l=2*i+1,r=l+1;let m=i;if(l<hp.length&&hp[l][0]<hp[m][0])m=l;if(r<hp.length&&hp[r][0]<hp[m][0])m=r;if(m===i)break;[hp[m],hp[i]]=[hp[i],hp[m]];i=m}}return top};
-    while(hp.length){const[du,u]=pop();if(du>d.get(u))continue;for(const[v,L,k]of adj.get(u)){const nd=du+L;if(nd<(d.has(v)?d.get(v):Infinity)){d.set(v,nd);prev.set(v,[u,k]);push([nd,v])}}}
-    let far=s;for(const[v,x]of d)if(x>d.get(far))far=v;return{far,d,prev}};
+    srcs.forEach((s,i)=>{d.set(s,0);own.set(s,i);push([0,s])});
+    while(hp.length){const[du,u]=pop();if(du>d.get(u))continue;for(const[v,L,k]of adj.get(u)){const nd=du+L;if(nd<(d.has(v)?d.get(v):Infinity)){d.set(v,nd);prev.set(v,[u,k]);own.set(v,own.get(u));push([nd,v])}}}
+    return{d,prev,own}};
+  const better=(a,b)=>fromBottom?(Y(a)>Y(b)||(Y(a)===Y(b)&&X(a)<X(b))):(Y(a)<Y(b)||(Y(a)===Y(b)&&X(a)<X(b)));
+  const extreme=ns=>ns.reduce((m,n)=>m===null||better(n,m)?n:m,null);
   const done=new Set(),out=[];
-  const[x0,y0,bw]=roiBox();
-  for(const s of adj.keys()){if(done.has(s))continue;const A=sweep(s);let top=s;
-    for(const v of A.d.keys()){done.add(v);if(fromBottom?v>top:v<top)top=v}  /* 根：添字が最小＝最も上の点が根元／葉：最も下の点（茎の付け根）が根元 */
-    const B=sweep(top),segs=[];let v=B.far;
-    while(v!==top){const[u,k]=B.prev.get(v),c=chains[k];segs.push(c[0]===u?c:c.slice().reverse());v=u}
-    const path=segs.reverse().flat();
-    if(path.length<2)continue;
-    let ymax=0,ymin=1e9;for(const i of path){const y=i/bw|0;if(y>ymax)ymax=y;if(y<ymin)ymin=y}
-    out.push({len:B.d.get(B.far),path,base:[top%bw+x0,(top/bw|0)+y0],depth:fromBottom?(top/bw|0)-ymin:ymax-(top/bw|0)})}
+  for(const s of adj.keys()){if(done.has(s))continue;const nodes=[...sweep([s]).d.keys()];for(const v of nodes)done.add(v);
+    let srcs=[];
+    if(split!=null)for(const side of[nodes.filter(n=>X(n)<split),nodes.filter(n=>X(n)>=split)]){const c=side.filter(n=>!baseOk||baseOk(X(n),Y(n)));if(c.length)srcs.push(extreme(c))}
+    if(srcs.length<2)srcs=[extreme(nodes)];
+    const B=sweep(srcs);
+    srcs.forEach((top,i)=>{let far=top;for(const[v,x]of B.d)if(B.own.get(v)===i&&x>B.d.get(far))far=v;
+      const segs=[];let v=far;
+      while(v!==top){const[u,k]=B.prev.get(v),c=chains[k];segs.push(ends[k][0]===u?c:c.slice().reverse());v=u}
+      const path=segs.reverse().flat();if(path.length<2)return;
+      let ymax=0,ymin=1e9;for(const q of path){const y=q/bw|0;if(y>ymax)ymax=y;if(y<ymin)ymin=y}
+      const ty=Y(top);out.push({len:B.d.get(far),path,base:[X(top)+x0,ty+y0],depth:fromBottom?ty-ymin:ymax-ty})})}
   return out;
 }
 function showAuto(){const a=S.auto;if(!a)return;
   const v=px=>px==null?'<span class="warn" style="font-size:18px">検出なし</span>':S.pxmm>0?fmt(mm(px))+' <small>mm</small>':fmt(px,0)+' <small>px</small>';
-  $('autoLen').innerHTML=a.mode==='total'?'総延長 '+v(a.total):a.picked.map(p=>`<small>${p.side}</small> ${v(p.len)}${p.manual?' <small>（クリックで選択）</small>':''}${p.note?` <small class="warn">${p.note}</small>`:''}`).join('<br>');
+  const fx=s=>S.rows.find(r=>r.img===S.name&&r.kind==='補正'&&r.side===s);
+  $('autoLen').innerHTML=a.mode==='total'?'総延長 '+v(a.total):a.picked.map(p=>fx(p.side)?`<small>${p.side}</small> ${v(fx(p.side).px)} <small>（なぞって補正）</small>`:`<small>${p.side}</small> ${v(p.len)}${p.manual?' <small>（クリックで選択）</small>':''}${p.note?` <small class="warn">${p.note}</small>`:''}`).join('<br>');
   const rs=S.rois.get(S.name);
   $('autoInfo').textContent=`測定範囲：${rs?rs.src:'画像全体'}（黄色の枠）・しきい値 ${a.thr}。${a.mode==='total'?'赤線が測った中心線です。':(LEAF()?'緑線が採用した葉（茎の付け根から葉先まで、葉の中心をたどった線）、橙線は他の候補（クリックで採用）です。':'緑線が採用した根、橙線は他の候補（クリックで採用）、赤線はそれ以外に抽出されたもの（水滴など）です。')}`}
 /* 測定結果を結果一覧へ（同じ画像の自動測定の行は置き換え） */
 function commitRows(){const a=S.auto;if(!a)return;
   S.rows=S.rows.filter(r=>!(r.img===S.name&&r.kind==='自動'));const src=(S.scales.get(S.name)||{}).src||'';
   if(a.mode==='total')S.rows.push({id:S.nextId++,img:S.name,name:'総延長',kind:'自動',pxmm:S.pxmm,src,px:a.total,pts:null});
-  else for(const p of a.picked){const nm=LEAF()?p.side+'の葉':p.side;S.rows.push({id:S.nextId++,img:S.name,name:p.len==null?nm+'（検出なし）':nm,kind:'自動',pxmm:S.pxmm,src,px:p.len,pts:p.pts})}
+  else for(const p of a.picked){const nm=LEAF()?p.side+'の葉':p.side;
+    if(S.rows.some(r=>r.img===S.name&&r.kind==='補正'&&r.side===p.side))continue;  /* なぞって補正した側は自動の値を出さない */
+    S.rows.push({id:S.nextId++,img:S.name,name:p.len==null?nm+'（検出なし）':nm,kind:'自動',pxmm:S.pxmm,src,px:p.len,pts:p.pts})}
   save();renderRows()}
 
 /* Zhang–Suen 細線化（前景の画素だけを毎回たどる） */
@@ -790,7 +874,9 @@ function renderRows(){
   tb.innerHTML=S.rows.map(r=>`<tr data-id="${r.id}" class="${r.id===S.sel?'sel':''}"><td title="${esc(r.img)}" style="max-width:7em;overflow:hidden;text-overflow:ellipsis">${esc(r.img)}</td><td><input value="${esc(r.name)}" aria-label="名前"></td><td>${esc(r.kind)}</td><td class="n">${fmt(rmm(r))}</td><td class="n">${fmt(r.px,1)}</td><td><button class="x" aria-label="削除">×</button></td></tr>`).join('');
 }
 $('tbl').addEventListener('click',e=>{const tr=e.target.closest('tr[data-id]');if(!tr)return;const id=+tr.dataset.id;
-  if(e.target.closest('.x')){S.rows=S.rows.filter(r=>r.id!==id);save();renderRows();draw();return}
+  if(e.target.closest('.x')){const g=S.rows.find(r=>r.id===id);S.rows=S.rows.filter(r=>r.id!==id);
+    if(g&&g.kind==='補正'&&g.img===S.name&&S.auto){commitRows();showAuto()}  /* 補正を消したら自動の値に戻す */
+    save();renderRows();draw();return}
   S.sel=S.sel===id?null:id;const r=S.rows.find(r=>r.id===id);if(r&&r.img!==S.name&&S.imgs.has(r.img))show(r.img);renderRows();draw()});
 $('tbl').addEventListener('change',e=>{const tr=e.target.closest('tr[data-id]');if(!tr)return;const r=S.rows.find(r=>r.id===+tr.dataset.id);if(r){r.name=e.target.value;save();draw()}});
 function table(sep){const q=v=>sep===','&&/[",\n]/.test(v)?'"'+String(v).replace(/"/g,'""')+'"':v;

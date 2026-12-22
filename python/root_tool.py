@@ -15,6 +15,7 @@ import json
 import os
 import queue
 import threading
+import sys
 import traceback
 from pathlib import Path
 
@@ -94,6 +95,8 @@ class App:
         self.crop_mode = False              # 切り抜く範囲を選んでいる最中
         self.crop_sel = None                # 選んでいる範囲 (この画像の px)
         self.crop_label = tk.StringVar()
+        self.snap_mode = False              # なぞって補正の最中
+        self.stroke = None                  # なぞっている線 (画像の座標 (y, x) の列)
 
         self.vars = {k: tk.StringVar(value=f"{v:g}") for k, v in DEFAULTS.items() if isinstance(v, float)}
         self.threshold = tk.StringVar(value=DEFAULTS["threshold"])
@@ -167,6 +170,8 @@ class App:
         mid.rowconfigure(1, weight=1)
         tb = ttk.Frame(mid)
         tb.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 2))
+        self.btn_snap_tb = ttk.Button(tb, text="✎ なぞって補正", width=14, command=self.toggle_snap)
+        self.btn_snap_tb.pack(side="left", padx=(0, 4))
         self.btn_crop_tb = ttk.Button(tb, text="✂ 切り抜き", width=10, command=self.toggle_crop)
         self.btn_crop_tb.pack(side="left", padx=(0, 6))
         ttk.Button(tb, text="全体表示", width=8, command=self.zoom_fit).pack(side="left")
@@ -453,7 +458,7 @@ class App:
         for p in new:
             self.files.append(p)
             self.items[p] = {"status": "待ち", "data": None, "error": None, "roi": self.fixed_roi,
-                             "force": {}, "excl": set(), "crop": None}
+                             "force": {}, "excl": set(), "crop": None, "snap": {}}
             self.tree.insert("", "end", iid=str(p), text=p.name, values=("", "", "待ち"))
         if new and self.cur is None:
             self.tree.selection_set(str(new[0]))
@@ -538,7 +543,12 @@ class App:
                 self.q.put(("start", gen, p))
                 try:
                     r = rl.measure_image(p, args)
-                    r.pop("res", None)             # 大きい配列は持たない
+                    res = r.pop("res", None)       # 大きい配列は持たない（なぞって補正に要る分だけ圧縮して残す）
+                    if res is not None and res.get("mask") is not None:
+                        m = res["mask"]
+                        r["snapres"] = {"mask_bits": np.packbits(m), "mask_shape": m.shape, "f": res["f"],
+                                        "off": res.get("off", (0, 0)), "roi": res["roi"], "mark": res["mark"],
+                                        "gray_w": res["gray"].shape[1]}
                     self.q.put(("measured", gen, p, r, None))
                 except Exception as e:
                     self.q.put(("measured", gen, p, None, f"{type(e).__name__}: {e}"))
@@ -631,7 +641,7 @@ class App:
         it = self.items.get(self.cur) if self.cur else None
         d = it["data"] if it else None
         self.btn_auto_roi.configure(state="normal" if it and it["roi"] else "disabled")
-        self.btn_undo_pick.configure(state="normal" if it and (it["force"] or it["excl"]) else "disabled")
+        self.btn_undo_pick.configure(state="normal" if it and (it["force"] or it["excl"] or it.get("snap")) else "disabled")
         if it and (it["roi"] or d):
             for var, v in zip(self.roi_vars, it["roi"] or d["roi"]):
                 var.set(str(int(v)))
@@ -886,7 +896,7 @@ class App:
         info = f"カーソル位置: X={int(ix)}  Y={int(iy)}" if 0 <= ix < w and 0 <= iy < h else ""
         cursor = "crosshair"
         if not self.drag:
-            ln, side = self.hit_line(e) if not self.crop_mode else (None, None)
+            ln, side = self.hit_line(e) if not (self.crop_mode or self.snap_mode) else (None, None)
             if ln is not None:
                 cursor = "hand2"
                 picked = any(ln is p for p in self.items[self.cur]["data"]["picked"])
@@ -941,6 +951,10 @@ class App:
     def on_press(self, e):
         if self.img is None or self.cur is None:
             return
+        if self.snap_mode:
+            ix, iy = self._img_xy(e)
+            self.stroke = [(iy, ix)]
+            return
         self.drag = {"sx": e.x, "sy": e.y, "start": self._img_xy(e), "mode": self.roi_mode(e),
                      "roi": self.cur_roi(), "moved": False}
 
@@ -973,6 +987,15 @@ class App:
         return int(round(x0)), int(round(y0)), int(round(x1 - x0)), int(round(y1 - y0))
 
     def on_motion(self, e):
+        if self.snap_mode and self.stroke is not None:
+            ix, iy = self._img_xy(e)
+            ly, lx = self.stroke[-1]
+            if np.hypot(iy - ly, ix - lx) * self.scale >= 3:
+                self.stroke.append((iy, ix))
+                self.canvas.delete("stroke")
+                self.canvas.create_line(*[v for y, x in self.stroke for v in self._c(x, y)], fill="#ffe14a",
+                                        width=2, dash=(6, 4), tags="stroke")
+            return
         dg = self.drag
         if not dg:
             return
@@ -990,6 +1013,11 @@ class App:
                 var.set(str(v))
 
     def on_release(self, e):
+        if self.snap_mode and self.stroke is not None:
+            st, self.stroke = self.stroke, None
+            self.canvas.delete("stroke")
+            self.finish_snap(st)
+            return
         dg, self.drag = self.drag, None
         if not dg:
             return
@@ -1108,7 +1136,7 @@ class App:
     def reset_choice(self):
         it = self.items.get(self.cur)
         if it:
-            it["force"], it["excl"] = {}, set()
+            it["force"], it["excl"], it["snap"] = {}, set(), {}
             self.apply_choice(it)
             self.update_row(self.cur)
             self.show_result()
@@ -1125,7 +1153,9 @@ class App:
         for row in d["rows"]:
             side = row["side"]
             best, note = None, ""
-            if side in it["force"]:
+            if side in it.get("snap", {}):     # なぞって補正した側は、その線を使う
+                best, note = it["snap"][side], "なぞって補正"
+            elif side in it["force"]:
                 best = next((c for c in lines if line_key(c) == it["force"][side]), None)
                 note = "クリックで選択" if best is not None else ""
             if best is None:
@@ -1149,11 +1179,53 @@ class App:
         """根と葉では測り方が違うので、手で直した測定範囲と線の選び直しは捨てて全画像を測り直す。"""
         self.fixed_roi = None
         for it in self.items.values():
-            it.update(roi=None, force={}, excl=set())
+            it.update(roi=None, force={}, excl=set(), snap={})
         self.save_last()
         self.status.set("葉（地上部）を測ります。茎の付け根から葉先まで、葉の中心をたどります"
                         if self.target.get() == "leaf" else "根を測ります")
         self.enqueue(list(self.files))
+
+    # ---------- なぞって補正 ----------
+    def toggle_snap(self):
+        if self.crop_mode:
+            self.toggle_crop()
+        self.snap_mode = not self.snap_mode
+        self.btn_snap_tb.configure(text="✎ 補正をやめる" if self.snap_mode else "✎ なぞって補正")
+        self.status.set("根（葉）の根元から先端まで、大まかに左ドラッグでなぞってください。近くの中心線に吸い付けて測ります"
+                        "（右ドラッグで移動）。やめるときはもう一度ボタン" if self.snap_mode else "")
+
+    def finish_snap(self, stroke):
+        it = self.items.get(self.cur)
+        d = it["data"] if it else None
+        if not d or len(stroke) < 2:
+            return
+        if np.hypot(stroke[-1][0] - stroke[0][0], stroke[-1][1] - stroke[0][1]) * self.scale < 15 and len(stroke) < 6:
+            return
+        try:
+            sr = d.get("snapres")
+            sn = None
+            if sr:
+                m = np.unpackbits(sr["mask_bits"])[:int(np.prod(sr["mask_shape"]))].reshape(sr["mask_shape"]).astype(bool)
+                sn = rl.snap_trace({"mask": m, "f": sr["f"], "off": sr["off"], "roi": sr["roi"], "mark": sr["mark"],
+                                    "gray_w": sr["gray_w"]}, stroke)
+        except Exception as ex:   # 補正できなかったら、なぞった線をそのまま使う
+            sn = None
+            print("snap failed:", ex, file=sys.stderr)
+        if sn is None:
+            pa = np.array(stroke, float)
+            dd = np.diff(pa, axis=0)
+            sn = {"length": float(np.hypot(dd[:, 0], dd[:, 1]).sum()), "path": pa, "base": pa[0], "tip": pa[-1],
+                  "depth": 0.0}
+        side = "左" if sn["base"][1] < d["split"] else "右"
+        it.setdefault("snap", {})[side] = sn
+        self.apply_choice(it)
+        self.update_row(self.cur)
+        self.show_result()
+        self.draw_overlay()
+        row = next((r for r in d["rows"] if r.get("side") == side), None)
+        if row:
+            self.status.set(f"{side}: {self.length_text(row)}{' mm' if row['length_mm'] != '' else ' px'}（なぞって補正）。"
+                            "元に戻すときは「根の選び直しを取り消す」")
 
     # ---------- 切り抜き (トリミング) ----------
     def toggle_crop(self):
@@ -1190,7 +1262,7 @@ class App:
         x, y, w, h = self.crop_sel
         it = self.items[self.cur]
         it.update(crop=[round(x / W, 5), round(y / H, 5), round(w / W, 5), round(h / H, 5)],
-                  roi=None, force={}, excl=set())
+                  roi=None, force={}, excl=set(), snap={})
         self.crop_mode = False
         self.btn_crop.configure(text="切り抜く範囲を選ぶ")
         self.btn_crop_tb.configure(text="✂ 切り抜き")
@@ -1221,7 +1293,7 @@ class App:
         self.btn_crop_one.configure(state="disabled")
         self.fixed_roi = None
         for it in self.items.values():
-            it.update(roi=None, force={}, excl=set())
+            it.update(roi=None, force={}, excl=set(), snap={})
         self.save_last()
         self.show_crop()
         self.enqueue(list(self.files))
@@ -1297,7 +1369,8 @@ class App:
                      if row.get("length_px", "") == ""]
             if self.base_mem:
                 notes.append("根元の記憶を使用")
-            notes += [f"{k}: クリックで選択" for k, row in (("左", L), ("右", R)) if row.get("note") == "クリックで選択"]
+            notes += [f"{k}: {row['note']}" for k, row in (("左", L), ("右", R))
+                      if row.get("note") in ("クリックで選択", "なぞって補正")]
             if it["excl"]:
                 notes.append(f"除外した線 {len(it['excl'])} 本")
             if not d["mark"]:

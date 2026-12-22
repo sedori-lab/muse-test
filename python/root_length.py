@@ -121,55 +121,140 @@ def load_image(path: Path) -> np.ndarray:
         return io.imread(path)
 
 
-def longest_paths(chains: list[np.ndarray], step: int, from_bottom: bool = False) -> list[dict]:
+def resolve_crossings(chains: list[np.ndarray], r: float = 12.0, min_straight: float = 0.77):
+    """2 本の根（葉）が交差して X 字になった所を、まっすぐ続く線どうしの組に分ける。
+
+    戻り値: 線 k の両端の節点 ID のリスト [(id_a, id_b), ...]。ふだんは座標のタプル。
+    交差点では、まっすぐ続く 2 本ずつに別の ID を与えるので、交差した 2 本は別々の線としてたどられる。
+    """
+    from collections import Counter
+
+    ids = [[tuple(ch[0]), tuple(ch[-1])] for ch in chains]
+    deg = Counter()
+    for a, b in ids:
+        deg[a] += 1
+        deg[b] += 1
+    junc = {n for n, c in deg.items() if c >= 3}
+    parent = {n: n for n in junc}
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    lens = [chain_length(ch, 1) for ch in chains]
+    internal = set()
+    for k, (a, b) in enumerate(ids):   # 短い線で結ばれた分岐点どうしは 1 つの交差点とみなす
+        if a in junc and b in junc and a != b and lens[k] <= r:
+            parent[find(a)] = find(b)
+            internal.add(k)
+    groups: dict = {}
+    for n in junc:
+        groups.setdefault(find(n), []).append(n)
+    for g, members in groups.items():
+        ms = set(members)
+        ext = [(k, e) for k, (a, b) in enumerate(ids) if k not in internal
+               for e, n in ((0, a), (1, b)) if n in ms]
+        if len(ext) != 4 or len({k for k, _ in ext}) != 4:
+            continue
+        if min(lens[k] for k, _ in ext) < 2.5 * r:   # 短い枝（根毛・細い側根）の分かれ目は交差とみなさない
+            continue
+        c = np.mean(np.array(members, float), axis=0)
+        dirs = []
+        for k, e in ext:
+            ch = chains[k] if e == 0 else chains[k][::-1]
+            q = np.asarray(ch[min(15, len(ch) - 1)], float) - c
+            n = np.hypot(*q)
+            dirs.append(q / n if n > 0 else q)
+        best = None
+        for pairs in (((0, 1), (2, 3)), ((0, 2), (1, 3)), ((0, 3), (1, 2))):
+            st = [-float(dirs[i] @ dirs[j]) for i, j in pairs]
+            if min(st) >= min_straight and (best is None or sum(st) > best[0]):
+                best = (sum(st), pairs)
+        if best is None:
+            continue
+        for t, (i, j) in enumerate(best[1]):
+            vid = ("交差", g, t, tuple(np.round(c).astype(int)))
+            for idx in (i, j):
+                k, e = ext[idx]
+                ids[k][e] = vid
+    return [tuple(x) for x in ids]
+
+
+def longest_paths(chains: list[np.ndarray], step: int, from_bottom: bool = False, split: float | None = None,
+                  base_ok=None, cross_r: float = 12.0) -> list[dict]:
     """つながった塊ごとに「根元から最も遠い先端まで」の経路を求める。
 
-    根元は塊の中で最も上にある点（根は上から垂れ下がるため）。
+    根元は塊の中で最も上にある点（根は上から垂れ下がるため。葉は最も下の点＝茎の付け根）。
     そこから枝分かれをたどって最も遠い先端までの長さを「最も長い根」とする。
     側根やヒゲは、主根より長くない限り無視される。
+
+    左右の株の根や葉が中央をまたいで触れ、1 つの塊になったとき（split を渡したとき）は、
+    左右それぞれの根元から同時にたどり、各点をたどった距離が近い方の株に割り当ててから、
+    株ごとに最も遠い先端を求める。中央で機械的に切らないので、中央をまたいで伸びた根や葉も測れる。
     """
+    ends = resolve_crossings(chains, cross_r) if cross_r > 0 else [(tuple(c[0]), tuple(c[-1])) for c in chains]
+    pos = lambda n: n[3] if len(n) == 4 and n[0] == "交差" else n   # 節点の座標 (y, x)
     adj: dict[tuple, list] = {}
     for k, ch in enumerate(chains):
-        a, b = tuple(ch[0]), tuple(ch[-1])
+        a, b = ends[k]
         if a == b:
             continue
         L = chain_length(ch, step)
         adj.setdefault(a, []).append((b, L, k))
         adj.setdefault(b, []).append((a, L, k))
 
-    def sweep(src):
-        dist, prev, h = {src: 0.0}, {}, [(0.0, src)]
+    def sweep(srcs):
+        dist, prev, own = {}, {}, {}
+        h = []
+        for i, s0 in enumerate(srcs):
+            dist[s0], own[s0] = 0.0, i
+            h.append((0.0, s0))
+        heapq.heapify(h)
         while h:
             d, u = heapq.heappop(h)
             if d > dist[u]:
                 continue
             for v, L, k in adj[u]:
                 if d + L < dist.get(v, float("inf")):
-                    dist[v], prev[v] = d + L, (u, k)
+                    dist[v], prev[v], own[v] = d + L, (u, k), own[u]
                     heapq.heappush(h, (d + L, v))
-        far = max(dist, key=dist.get)
-        return far, dist, prev
+        return dist, prev, own
 
-    out, done = [], set()
-    for s in adj:
-        if s in done:
-            continue
-        _, dist0, _ = sweep(s)
-        done |= set(dist0)
-        if from_bottom:  # 葉: 最も下の点（茎の付け根）を始点とする
-            a = max(dist0, key=lambda n: (n[0], -n[1]))
-        else:            # 根: 最も上の点を根元とする
-            a = min(dist0, key=lambda n: (n[0], n[1]))
-        b, dist, prev = sweep(a)
+    def path_to(a, b, prev):
         pts, v = [], b
         while v != a:  # b から a へ戻りながら点列をつなぐ
             u, k = prev[v]
             ch = chains[k]
-            seg = ch if tuple(ch[0]) == u else ch[::-1]
+            seg = ch if ends[k][0] == u else ch[::-1]
             pts.append(seg)
             v = u
-        path = np.concatenate(pts[::-1]) if pts else np.array([a])
-        out.append({"length": dist[b], "path": path, "base": path[0], "tip": path[-1]})
+        return np.concatenate(pts[::-1]) if pts else np.array([pos(a)])
+
+    extreme = (lambda ns: max(ns, key=lambda n: (pos(n)[0], -pos(n)[1]))) if from_bottom else \
+              (lambda ns: min(ns, key=lambda n: (pos(n)[0], pos(n)[1])))
+    out, done = [], set()
+    for s in adj:
+        if s in done:
+            continue
+        dist0, _, _ = sweep([s])
+        nodes = list(dist0)
+        done |= set(nodes)
+        srcs = []
+        if split is not None:   # 左右それぞれに根元の候補があれば、両方から始める
+            for side_nodes in ([n for n in nodes if pos(n)[1] < split], [n for n in nodes if pos(n)[1] >= split]):
+                cand = [n for n in side_nodes if base_ok is None or base_ok(pos(n))]
+                if cand:
+                    srcs.append(extreme(cand))
+        if len(srcs) < 2:
+            srcs = [extreme(nodes)]
+        dist, prev, own = sweep(srcs)
+        for i, a in enumerate(srcs):
+            mine = [n for n in dist if own[n] == i]
+            b = max(mine, key=dist.get)
+            path = path_to(a, b, prev)
+            out.append({"length": dist[b], "path": path, "base": path[0], "tip": path[-1]})
     return out
 
 
@@ -628,7 +713,7 @@ def analyze(path: Path, args) -> dict:
     sk[y:y + h, x:x + w] = sk_sub
     split = args.split * f if args.split is not None else x + w / 2
     return {"gray": gray, "sk": sk, "chains": chains, "thr": thr, "split": split, "roi": (x, y, w, h), "roi_from": roi_from, "mark": mark, "f": f,
-            "off": (oy, ox), "full_shape": full_shape}
+            "off": (oy, ox), "full_shape": full_shape, "mask": m}
 
 
 def find_bar(gray: np.ndarray):
@@ -693,7 +778,72 @@ def _analyze_leaf(rgb, gray, args, box, roi, roi_from, mark, f, off, full_shape)
     sk[y:y + h, x:x + w] = sk_sub
     split = args.split * f if args.split is not None else x + w / 2
     return {"gray": gray, "sk": sk, "chains": chains, "thr": thr, "split": split, "roi": (x, y, w, h),
-            "roi_from": roi_from, "mark": mark, "f": f, "off": off, "full_shape": full_shape}
+            "roi_from": roi_from, "mark": mark, "f": f, "off": off, "full_shape": full_shape, "mask": m}
+
+
+def snap_trace(res: dict, stroke, step: int = 5, radius_mm: float = 4.0) -> dict | None:
+    """なぞって補正: 人が大まかになぞった線（元の画像の座標 (y, x) の列）の近くだけで、
+    抽出した根（葉）の中心を通る最短の道をさがし、その長さを測る。
+
+    根の画素の上は進みやすく（中心ほど進みやすい）、根でない所は進みにくくするので、
+    なぞった線が多少ずれても根の中心に吸い付く。途切れた所はなぞった線に沿って渡る。
+    戻り値の length と path は元の画像の座標。
+    """
+    from scipy import ndimage as ndi
+    from skimage.draw import line as draw_line
+    from skimage.graph import route_through_array
+
+    if res.get("mask") is None or len(stroke) < 2:
+        return None
+    f = res["f"]
+    oy, ox = res.get("off", (0, 0))
+    rx, ry, rw, rh = res["roi"]
+    gw = res["gray"].shape[1] if "gray" in res else res.get("gray_w", 2000)
+    ppm = res["mark"]["px_per_mm"] if res.get("mark") else 0.006 * gw * 1.4
+    R = max(12.0, radius_mm * ppm)
+    st = [((y - oy) * f - ry, (x - ox) * f - rx) for y, x in stroke]       # 測定範囲の中の座標
+    ys, xs = [p[0] for p in st], [p[1] for p in st]
+    y0, y1 = max(0, int(min(ys) - R)), min(rh - 1, int(max(ys) + R) + 1)
+    x0, x1 = max(0, int(min(xs) - R)), min(rw - 1, int(max(xs) + R) + 1)
+    if y1 - y0 < 3 or x1 - x0 < 3:
+        return None
+    m = res["mask"][y0:y1 + 1, x0:x1 + 1]
+    line_img = np.zeros(m.shape, bool)
+    clip = lambda v, n: int(min(max(round(v), 0), n - 1))
+    for (ya, xa), (yb, xb) in zip(st[:-1], st[1:]):
+        rr, cc = draw_line(clip(ya - y0, m.shape[0]), clip(xa - x0, m.shape[1]),
+                           clip(yb - y0, m.shape[0]), clip(xb - x0, m.shape[1]))
+        line_img[rr, cc] = True
+    corridor = ndi.distance_transform_edt(~line_img) <= R
+    mm = m & corridor
+    dt = ndi.distance_transform_edt(mm)
+    cost = np.where(mm, 1 + 8 / (1 + dt), 10.0)
+    cost[~corridor] = 1e6
+
+    def near(p):
+        py, px = p[0] - y0, p[1] - x0
+        yy, xx = np.nonzero(mm)
+        if len(yy):
+            d = np.hypot(yy - py, xx - px)
+            i = int(np.argmin(d))
+            if d[i] <= R:
+                return int(yy[i]), int(xx[i])
+        return clip(py, m.shape[0]), clip(px, m.shape[1])
+
+    idx, _ = route_through_array(cost, near(st[0]), near(st[-1]), fully_connected=True, geometric=True)
+    raw = np.array(idx, float)
+    if len(raw) > 7:   # 画素の階段を均す
+        k = np.ones(7) / 7
+        raw = np.c_[np.convolve(np.pad(raw[:, 0], 3, mode="edge"), k, "valid"),
+                    np.convolve(np.pad(raw[:, 1], 3, mode="edge"), k, "valid")]
+    sel = list(range(0, len(raw), step))
+    if sel[-1] != len(raw) - 1:
+        sel.append(len(raw) - 1)
+    pts = raw[sel] + (y0 + ry, x0 + rx)
+    path = pts / f + (oy, ox)                                             # 元の画像の座標
+    d = np.diff(path, axis=0)
+    L = float(np.hypot(d[:, 0], d[:, 1]).sum())
+    return {"length": L, "path": path, "base": path[0], "tip": path[-1], "depth": 0.0}
 
 
 def prune_spurs(sk: np.ndarray, n: int) -> np.ndarray:
@@ -880,7 +1030,15 @@ def measure_image(path: Path, args) -> dict:
         L = sum(chain_length(ch, args.step) for ch in res["chains"]) * k
         rows.append({"file": path.name, "length_px": round(L, 1), "length_mm": mm(L), **extra, "threshold": thr255})
     else:
-        lines = [_scaled(c, k, (oy, ox), leaf) for c in longest_paths(res["chains"], args.step, leaf)]
+        rx, ry, rw, rh = res["roi"]   # 処理した画像の座標
+        if leaf:
+            base_ok = lambda n: n[0] >= ry + 0.75 * rh
+        else:
+            band_w = ry + rh * args.top_band if args.top_band > 0 else float("inf")
+            base_ok = lambda n: n[0] <= band_w
+        lines = [_scaled(c, k, (oy, ox), leaf)
+                 for c in longest_paths(res["chains"], args.step, leaf, res["split"], base_ok,
+                                        max(8.0, 1.5 * res["mark"]["px_per_mm"]) if res["mark"] else 12.0)]
         lines = [c for c in lines if c["length"] >= max(15.0, min_px * 0.3)]
         cands = [c for c in lines if c["length"] >= min_px and c["depth"] >= sel["min_depth"] * c["length"]
                  and sel["low"] <= c["base"][0] <= sel["band"]]
